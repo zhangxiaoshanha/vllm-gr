@@ -118,7 +118,11 @@ def prepare(args: argparse.Namespace) -> None:
         "max_decode_steps": args.generated_steps,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            # "auto" lets GRConfig bind the backend to the driver's device
+            # (see resolve_constraint_backend); a hard-coded "cuda" makes the
+            # prepared setup unusable on NPU, whose backend this repo already
+            # ships (vllm_gr/constraints/npu_backend.py).
+            "backend": args.constraint_backend,
             "max_top_k": args.beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",
@@ -490,6 +494,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.7)
     parser.add_argument("--request-timeout", type=float, default=180)
     parser.add_argument("--port", type=int, default=7001)
+    parser.add_argument(
+        "--constraint-backend",
+        choices=("auto", "cpu", "cuda", "npu"),
+        default="auto",
+        help=(
+            "Placement for the prepared constraint table. 'auto' (default) binds it "
+            "to the device the benchmark driver runs on."
+        ),
+    )
     parser.add_argument(
         "--ab-prefill-grid", action="store_true", help="Capture the B=1,2,4 performance workload"
     )

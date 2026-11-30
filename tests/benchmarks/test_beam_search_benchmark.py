@@ -22,6 +22,13 @@ from benchmarks.metrics import linear_percentile_sorted
 from benchmarks.qwen import benchmark_v1 as benchmark
 from benchmarks.qwen import make_workload as workload
 from tests.helpers.paths import REPO_ROOT
+from vllm_gr.config.models import (
+    ConstraintBackendKind,
+    ConstraintConfig,
+    ConstraintTableSpec,
+    GRConfig,
+    resolve_constraint_backend,
+)
 
 
 class _Tokenizer:
@@ -208,7 +215,7 @@ def test_finalize_args_generates_self_contained_paths(tmp_path: Path) -> None:
     assert args.constraint_artifact.endswith("constraint_table_beam128.safetensors")
 
 
-def test_canonical_config_enables_cuda_artifact(tmp_path: Path) -> None:
+def test_canonical_config_binds_constraint_backend_to_device(tmp_path: Path) -> None:
     args = Namespace(
         disable_beam_graph=False,
         beam_width=128,
@@ -227,8 +234,41 @@ def test_canonical_config_enables_cuda_artifact(tmp_path: Path) -> None:
     assert config["beam_graph_enabled"] is True
     assert config["beam_width"] == [128, 128, 128]
     assert config["max_decode_steps"] == 3
-    assert config["constraint_table"]["backend"] == "cuda"
+    # The prepared config must not pin a device: GRConfig binds "auto" to the
+    # device the driver runs on (CPU, CUDA or NPU).
+    assert config["constraint_table"]["backend"] == "auto"
     assert config["constraint_table"]["path"] == str(artifact.path)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected"),
+    [
+        ("cpu", ConstraintBackendKind.CPU),
+        ("cuda", ConstraintBackendKind.CUDA),
+        ("npu", ConstraintBackendKind.NPU),
+    ],
+)
+def test_auto_constraint_backend_resolves_per_device(
+    device_type: str, expected: ConstraintBackendKind
+) -> None:
+    """The benchmark's "auto" default must work on every supported device.
+
+    A hard-coded "cuda" raised ``CUDA constraint backend requires a CUDA
+    device`` on NPU even though this repo ships an NPU backend.
+    """
+    digest = "sha256:" + "a" * 64
+    spec = ConstraintTableSpec(
+        path=str(Path("table.safetensors").resolve()),
+        backend=ConstraintBackendKind.AUTO,
+        max_top_k=32,
+        format="constraint_table_v1",
+        artifact_digest=digest,
+        tokenizer_digest=digest,
+    )
+    resolved = resolve_constraint_backend(
+        GRConfig(constraint=ConstraintConfig(mode="table", table=spec)), device_type
+    )
+    assert resolved.constraint.table.backend is expected
 
 
 def test_timeline_profiles_repeat_runs_and_moves_gzip_trace(tmp_path: Path) -> None:

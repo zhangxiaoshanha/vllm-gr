@@ -102,7 +102,9 @@ def run_v1_benchmark(args, tokenizer, requests):
             "max_decode_steps": steps,
             "constraint_mode": "table",
             "constraint_table": {
-                "backend": "cuda",
+                # "auto" lets GRConfig bind the backend to the device the driver
+                # runs on; a hard-coded "cuda" makes this unusable on NPU.
+                "backend": "auto",
                 "max_top_k": args.n,
                 "path": str(artifact.resolve()),
                 "format": "constraint_table_v1",

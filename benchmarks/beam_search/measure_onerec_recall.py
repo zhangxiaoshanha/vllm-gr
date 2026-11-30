@@ -68,7 +68,9 @@ def recall_gr_config(
         "prefill_kv_bound": RECALL_PREFILL_KV_BOUND,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            # "auto" lets GRConfig bind the backend to the device the driver
+            # runs on; a hard-coded "cuda" makes this unusable on NPU.
+            "backend": "auto",
             "max_top_k": beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",

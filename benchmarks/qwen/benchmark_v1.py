@@ -324,7 +324,9 @@ def canonical_gr_config(args: argparse.Namespace, artifact: ConstraintArtifact) 
         "max_decode_steps": args.beam_steps,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            # "auto" lets GRConfig bind the backend to the device the driver
+            # runs on; a hard-coded "cuda" makes this unusable on NPU.
+            "backend": "auto",
             "path": str(artifact.path),
             "format": "constraint_table_v1",
             "max_top_k": args.beam_width,
