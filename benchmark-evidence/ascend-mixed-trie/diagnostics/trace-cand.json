@@ -1,0 +1,142 @@
+{
+  "label": "cand",
+  "backend_sha256": "6a46c377806a8c9f78abc8935e5f8f3aceec5e8c13d8a3019c43bb37830a280d",
+  "layouts": {
+    "grouped": {
+      "events": [
+        {
+          "step": 0,
+          "rows": 8,
+          "input_runs": [
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              4
+            ],
+            [
+              1,
+              4
+            ]
+          ]
+        },
+        {
+          "step": 1,
+          "rows": 1024,
+          "input_runs": [
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              512
+            ],
+            [
+              1,
+              512
+            ]
+          ]
+        },
+        {
+          "step": 2,
+          "rows": 1024,
+          "input_runs": [
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              512
+            ],
+            [
+              1,
+              512
+            ]
+          ]
+        }
+      ],
+      "ranked_sha256": "a37187d84db11e7d8d3792c2406a9691c662297e5e09c89fbe0026bb70334d41"
+    },
+    "interleaved": {
+      "events": [
+        {
+          "step": 0,
+          "rows": 8,
+          "input_runs": [
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              4
+            ],
+            [
+              1,
+              4
+            ]
+          ]
+        },
+        {
+          "step": 1,
+          "rows": 1024,
+          "input_runs": [
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              512
+            ],
+            [
+              1,
+              512
+            ]
+          ]
+        },
+        {
+          "step": 2,
+          "rows": 1024,
+          "input_runs": [
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            0,
+            1
+          ],
+          "calls": [
+            [
+              0,
+              512
+            ],
+            [
+              1,
+              512
+            ]
+          ]
+        }
+      ],
+      "ranked_sha256": "ceb58abcbc9c2fe744518ab2691aab43b7bbfc106b39d3323aec29e754863b07"
+    }
+  }
+}

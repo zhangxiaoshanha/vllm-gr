@@ -1,0 +1,19 @@
+{
+  "python": "3.11.18",
+  "arch": "aarch64",
+  "eight": {
+    "samples": 10000,
+    "median_us": 1.81,
+    "p99_us": 1.91
+  },
+  "thousand_twenty_four": {
+    "samples": 10000,
+    "median_us": 15.14,
+    "p99_us": 15.301
+  },
+  "steps_8_1024_1024": {
+    "samples": 10000,
+    "median_us": 31.6,
+    "p99_us": 31.86
+  }
+}

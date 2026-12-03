@@ -1,0 +1,43 @@
+{
+  "sha": "ffc43026a994fadaa37cedd882650384ab05500a",
+  "backend_sha256": "6a46c377806a8c9f78abc8935e5f8f3aceec5e8c13d8a3019c43bb37830a280d",
+  "inputs": {
+    "artifact": "sha256:3b8ed4fc4a026ecb3b99ad676de31083a40ac80d4e0392368b480820883c217d",
+    "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+  },
+  "warmup_per_layout": 1,
+  "samples_per_layout": 2,
+  "expected_ranked_sha256": {
+    "interleaved": "ceb58abcbc9c2fe744518ab2691aab43b7bbfc106b39d3323aec29e754863b07",
+    "grouped": "a37187d84db11e7d8d3792c2406a9691c662297e5e09c89fbe0026bb70334d41"
+  },
+  "completed": true,
+  "timed_batches": [
+    {
+      "index": 0,
+      "layout": "grouped",
+      "ms": 216.674487
+    },
+    {
+      "index": 0,
+      "layout": "interleaved",
+      "ms": 214.434344
+    },
+    {
+      "index": 1,
+      "layout": "interleaved",
+      "ms": 215.716941
+    },
+    {
+      "index": 1,
+      "layout": "grouped",
+      "ms": 216.561125
+    }
+  ],
+  "pytest": {
+    "passed": 50,
+    "warnings": 3,
+    "seconds": 11.41
+  },
+  "environment": "xLLM OPP first; preloaded custom_ops_lib in each model process; clean checkout."
+}

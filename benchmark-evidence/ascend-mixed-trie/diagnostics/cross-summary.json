@@ -1,0 +1,49 @@
+{
+  "samples_per_version": 1000,
+  "separate_warmup_pairs": 12,
+  "random_order_seed": 20261203,
+  "model_processes": 1,
+  "batch_layout": "AAAABBBB",
+  "ms": {
+    "mean": {
+      "base": 228.963651877,
+      "cand": 229.114617805,
+      "delta": 0.15096592800000508,
+      "pct": 0.06593445150022692
+    },
+    "p50": {
+      "base": 227.2831505,
+      "cand": 227.654807,
+      "delta": 0.3716565000000003,
+      "pct": 0.1635213605506669
+    },
+    "p95": {
+      "base": 248.1374062,
+      "cand": 247.99684225,
+      "delta": -0.14056395000000066,
+      "pct": -0.056647626068395684
+    },
+    "p99": {
+      "base": 254.88310594,
+      "cand": 253.97398819,
+      "delta": -0.9091177500000072,
+      "pct": -0.3566802698229843
+    }
+  },
+  "p99_delta_ms_95pct_circular_paired_block_bootstrap": {
+    "10": [
+      -1.9498451927499723,
+      2.419975432999987
+    ],
+    "20": [
+      -1.8674649134999293,
+      2.4244462862499927
+    ],
+    "40": [
+      -1.8977220599999782,
+      2.501551242000001
+    ]
+  },
+  "bootstrap_replicates_per_block_length": 4000,
+  "source_unmodified_results_verified_per_batch": true
+}

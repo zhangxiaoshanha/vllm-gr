@@ -1,0 +1,483 @@
+{
+  "model": "OneRec-1.7B BF16",
+  "device": "Ascend 910B4",
+  "runner": "V1 eager",
+  "batch_size": 8,
+  "beam_width": 128,
+  "total_timed_batches": 4000,
+  "total_warmup_batches": 192,
+  "output_matches_reference_each_batch": true,
+  "identity": {
+    "sha": "d49615338b97d59ca21877c7ce4ea0633c3dd18f",
+    "inputs": {
+      "artifact": "sha256:3b8ed4fc4a026ecb3b99ad676de31083a40ac80d4e0392368b480820883c217d",
+      "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+    },
+    "expected_ranked_sha256": {
+      "interleaved": "ceb58abcbc9c2fe744518ab2691aab43b7bbfc106b39d3323aec29e754863b07",
+      "grouped": "a37187d84db11e7d8d3792c2406a9691c662297e5e09c89fbe0026bb70334d41"
+    },
+    "prompt_ids": [
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        15,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        16,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        17,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        18,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        19,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        20,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        21,
+        13,
+        176245
+      ],
+      [
+        67644,
+        2766,
+        1372,
+        220,
+        22,
+        13,
+        176245
+      ]
+    ],
+    "model": "OneRec-1.7B",
+    "config": {
+      "beam_graph_enabled": false,
+      "prefill_graph_enabled": false,
+      "worker_decision": true,
+      "beam_width": [
+        128,
+        128,
+        128
+      ],
+      "candidate_width": [
+        128,
+        128,
+        128
+      ],
+      "max_decode_steps": 3,
+      "decode_graph_batch_size": 8,
+      "beam_batch_sizes": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "constraint_mode": "table",
+      "constraint_table": {
+        "backend": "npu",
+        "max_top_k": 128,
+        "format": "constraint_table_v2",
+        "path": "constraint.safetensors",
+        "digests": {
+          "artifact": "sha256:3b8ed4fc4a026ecb3b99ad676de31083a40ac80d4e0392368b480820883c217d",
+          "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        }
+      }
+    }
+  },
+  "source_sha256": {
+    "base": "295233fbbcfd8dbe9bdb48b643a4f64cd2ec89c947037c623634275793a9aafc",
+    "cand": "6a46c377806a8c9f78abc8935e5f8f3aceec5e8c13d8a3019c43bb37830a280d"
+  },
+  "layouts": {
+    "interleaved": {
+      "samples_per_version": 1000,
+      "baseline_ms": {
+        "mean": 248.737342899,
+        "std": 5.149261428422092,
+        "p50": 247.7627895,
+        "p90": 254.42108410000003,
+        "p95": 258.96896274999995,
+        "p99": 269.43486545999997,
+        "unit": "ms"
+      },
+      "candidate_ms": {
+        "mean": 232.127131577,
+        "std": 6.353795770564378,
+        "p50": 230.66549650000002,
+        "p90": 241.523976,
+        "p95": 246.8974531,
+        "p99": 251.9900012,
+        "unit": "ms"
+      },
+      "latency_change_percent": {
+        "p50": -6.900670207379944,
+        "p95": -4.6613731320588325,
+        "p99": -6.474612790077017,
+        "mean": -6.677811674117862
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "baseline_p99_ms": 262.98777819,
+          "candidate_p99_ms": 253.438718,
+          "latency_change_percent": -3.6309900998901523
+        },
+        {
+          "pair": 2,
+          "baseline_p99_ms": 266.50246514,
+          "candidate_p99_ms": 252.08791681,
+          "latency_change_percent": -5.408786114765474
+        },
+        {
+          "pair": 3,
+          "baseline_p99_ms": 271.92315551,
+          "candidate_p99_ms": 250.87476150999998,
+          "latency_change_percent": -7.740566985008368
+        },
+        {
+          "pair": 4,
+          "baseline_p99_ms": 270.2211474,
+          "candidate_p99_ms": 242.54994972999995,
+          "latency_change_percent": -10.24020434234899
+        }
+      ]
+    },
+    "grouped": {
+      "samples_per_version": 1000,
+      "baseline_ms": {
+        "mean": 227.79042531300001,
+        "std": 4.845902277766871,
+        "p50": 226.8100775,
+        "p90": 233.1658379,
+        "p95": 237.6305561,
+        "p99": 247.03909536,
+        "unit": "ms"
+      },
+      "candidate_ms": {
+        "mean": 229.785078005,
+        "std": 6.467669061249915,
+        "p50": 228.253287,
+        "p90": 239.4590961,
+        "p95": 244.4819066,
+        "p99": 249.2238271,
+        "unit": "ms"
+      },
+      "latency_change_percent": {
+        "p50": 0.636307485058718,
+        "p95": 2.8831942374939468,
+        "p99": 0.8843667990348969,
+        "mean": 0.8756525605758902
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "baseline_p99_ms": 244.57600660999995,
+          "candidate_p99_ms": 250.54973098,
+          "latency_change_percent": 2.442481767856197
+        },
+        {
+          "pair": 2,
+          "baseline_p99_ms": 246.12680415,
+          "candidate_p99_ms": 249.48197297,
+          "latency_change_percent": 1.3631870903240584
+        },
+        {
+          "pair": 3,
+          "baseline_p99_ms": 245.39897066999998,
+          "candidate_p99_ms": 250.41211947,
+          "latency_change_percent": 2.0428564905194513
+        },
+        {
+          "pair": 4,
+          "baseline_p99_ms": 247.81250119999999,
+          "candidate_p99_ms": 243.57037702,
+          "latency_change_percent": -1.7118281601848362
+        }
+      ]
+    }
+  },
+  "blocks": [
+    {
+      "label": "01-base",
+      "side": "base",
+      "layouts": {
+        "interleaved": {
+          "mean": 247.72253022799998,
+          "std": 4.06213051726517,
+          "p50": 246.823599,
+          "p90": 251.809404,
+          "p95": 253.32550405,
+          "p99": 262.98777819,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 227.205643832,
+          "std": 4.291998060476074,
+          "p50": 226.54026149999999,
+          "p90": 231.2619803,
+          "p95": 233.1214817,
+          "p99": 244.57600660999995,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "02-cand",
+      "side": "cand",
+      "layouts": {
+        "interleaved": {
+          "mean": 231.050687616,
+          "std": 7.470813052465361,
+          "p50": 228.1055065,
+          "p90": 243.7010311,
+          "p95": 247.75858805,
+          "p99": 253.438718,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 228.51944224800002,
+          "std": 7.482925015752873,
+          "p50": 225.5641935,
+          "p90": 240.8966043,
+          "p95": 246.09545865,
+          "p99": 250.54973098,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "03-cand",
+      "side": "cand",
+      "layouts": {
+        "interleaved": {
+          "mean": 234.070049528,
+          "std": 5.7334264826037895,
+          "p50": 232.84612700000002,
+          "p90": 242.1232777,
+          "p95": 247.6516022,
+          "p99": 252.08791681,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 232.002062928,
+          "std": 5.733322225913372,
+          "p50": 230.443484,
+          "p90": 242.09344480000001,
+          "p95": 245.51506105,
+          "p99": 249.48197297,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "04-base",
+      "side": "base",
+      "layouts": {
+        "interleaved": {
+          "mean": 248.63364869999998,
+          "std": 4.464662870330424,
+          "p50": 248.400192,
+          "p90": 253.90570739999998,
+          "p95": 256.79379305,
+          "p99": 266.50246514,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 227.27450554400002,
+          "std": 4.516887913131865,
+          "p50": 226.671247,
+          "p90": 231.668943,
+          "p95": 235.47986895000003,
+          "p99": 246.12680415,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "05-cand",
+      "side": "cand",
+      "layouts": {
+        "interleaved": {
+          "mean": 232.6765683,
+          "std": 6.818754532621715,
+          "p50": 230.564581,
+          "p90": 243.77467299999998,
+          "p95": 246.43190314999998,
+          "p99": 250.87476150999998,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 230.370836812,
+          "std": 6.986448320504724,
+          "p50": 227.886322,
+          "p90": 241.3912483,
+          "p95": 244.6018654,
+          "p99": 250.41211947,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "06-base",
+      "side": "base",
+      "layouts": {
+        "interleaved": {
+          "mean": 249.525572356,
+          "std": 5.9273937345966345,
+          "p50": 248.026204,
+          "p90": 257.5490069,
+          "p95": 261.78391145,
+          "p99": 271.92315551,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 227.982835412,
+          "std": 5.279168264480366,
+          "p50": 226.45543450000002,
+          "p90": 235.30811309999999,
+          "p95": 239.09124795,
+          "p99": 245.39897066999998,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "07-base",
+      "side": "base",
+      "layouts": {
+        "interleaved": {
+          "mean": 249.067620312,
+          "std": 5.720181078641971,
+          "p50": 247.8336085,
+          "p90": 255.423005,
+          "p95": 261.70746935,
+          "p99": 270.2211474,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 228.698716464,
+          "std": 5.07619711568544,
+          "p50": 227.401449,
+          "p90": 233.9651973,
+          "p95": 239.96321955,
+          "p99": 247.81250119999999,
+          "unit": "ms"
+        }
+      }
+    },
+    {
+      "label": "08-cand",
+      "side": "cand",
+      "layouts": {
+        "interleaved": {
+          "mean": 230.711220864,
+          "std": 4.365993229317713,
+          "p50": 230.1358985,
+          "p90": 236.1902475,
+          "p95": 238.45627855,
+          "p99": 242.54994972999995,
+          "unit": "ms"
+        },
+        "grouped": {
+          "mean": 228.247970032,
+          "std": 4.519368468263818,
+          "p50": 227.37401549999998,
+          "p90": 234.4201001,
+          "p95": 235.92155105,
+          "p99": 243.57037702,
+          "unit": "ms"
+        }
+      }
+    }
+  ],
+  "environment_match": {
+    "hashes": {
+      "measure.py": "28d5d0822a6598064fbaad9599551f50b524430b57580be9c700c0d1e18f4069",
+      "constraint.safetensors": "3b8ed4fc4a026ecb3b99ad676de31083a40ac80d4e0392368b480820883c217d",
+      "config.json": "43b8f3bd16d42450a441ba040bb20c0acf5e889f793d87ea4d3213d62572b94f",
+      "tokenizer.json": "0ccf4231869d9f8755b55133c211b48521a298a86cddf8b59ba9fe0481ecd9ba",
+      "model-00000-of-00001.safetensors": "cabc217fad6129ab15643753b7f7a2d8791f245f8c25a51c87f92499c574628d"
+    },
+    "packages": {
+      "vllm-gr": "0.30.0.dev1+gd49615338b97.npu",
+      "vllm": "0.30.0",
+      "vllm-ascend": "0.30.0rc2",
+      "torch": "2.10.0",
+      "torch-npu": "2.10.0.post7"
+    },
+    "driver": "25.5.1"
+  },
+  "per_container": {
+    "original": {
+      "interleaved": {
+        "samples_per_version": 500,
+        "baseline_p99_ms": 265.90080814,
+        "candidate_p99_ms": 253.413618,
+        "latency_change_percent": -4.6961835984437155
+      },
+      "grouped": {
+        "samples_per_version": 500,
+        "baseline_p99_ms": 246.59075307,
+        "candidate_p99_ms": 250.0355583,
+        "latency_change_percent": 1.3969725900557561
+      }
+    },
+    "rebuilt": {
+      "interleaved": {
+        "samples_per_version": 500,
+        "baseline_p99_ms": 271.86400500999997,
+        "candidate_p99_ms": 249.31339877000002,
+        "latency_change_percent": -8.29481131169626
+      },
+      "grouped": {
+        "samples_per_version": 500,
+        "baseline_p99_ms": 247.04648888,
+        "candidate_p99_ms": 248.25818035999998,
+        "latency_change_percent": 0.49047103866695085
+      }
+    }
+  }
+}
