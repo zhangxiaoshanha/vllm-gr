@@ -1,0 +1,36 @@
+{
+  "pairs": 1000,
+  "warmup_pairs": 12,
+  "metrics": {
+    "mean": {
+      "baseline_ms": 217.33737296200002,
+      "candidate_ms": 216.829633573,
+      "change_ms": -0.5077393890000224,
+      "change_percent": -0.2336180759343165
+    },
+    "p50": {
+      "baseline_ms": 216.64853399999998,
+      "candidate_ms": 216.20780050000002,
+      "change_ms": -0.4407334999999648,
+      "change_percent": -0.20343248664677072
+    },
+    "p95": {
+      "baseline_ms": 227.53277974999997,
+      "candidate_ms": 226.98556459999998,
+      "change_ms": -0.5472151499999995,
+      "change_percent": -0.24049947906461533
+    },
+    "p99": {
+      "baseline_ms": 234.03936051,
+      "candidate_ms": 233.56822425,
+      "change_ms": -0.47113626000000863,
+      "change_percent": -0.20130642084021932
+    }
+  },
+  "p99_delta_ms_95pct_bootstrap": [
+    -2.145210851499975,
+    0.24245294350000252
+  ],
+  "bootstrap_block_size_pairs": 20,
+  "bootstrap_resamples": 4000
+}
