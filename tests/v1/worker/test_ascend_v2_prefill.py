@@ -14,9 +14,12 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("max_model_len", "enable_bsnd"), [(8192, True), (256, True), (256, False)]
+    ("max_model_len", "enable_bsnd", "exact_only"),
+    [(8192, True, False), (256, True, False), (256, False, False), (8192, True, True)],
 )
-def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bsnd: bool) -> None:
+def test_prefill_graph_cached_kv_boundary_and_bsnd(
+    max_model_len: int, enable_bsnd: bool, exact_only: bool
+) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is unavailable")
@@ -36,6 +39,7 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
         beam_graph_enabled=False,
         deployment=DeploymentOptions(
             prefill_graph_enabled=True,
+            npu_prefill_exact_only=exact_only,
             prefill_token_buckets=(128, 512),
             beam_batch_sizes=(1, 2, 4) if enable_bsnd else (1, 2),
         ),
@@ -118,6 +122,16 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
         cases = long_context_cases if max_model_len == 8192 else multi_request_cases
         if not enable_bsnd:
             cases = (((190,), 0, "TND", False), ((256, 256), 0, "TND", False))
+        if exact_only:
+            cases = (
+                ((31,) * 4, 0, None, False),  # Both layouts would pad to 128.
+                ((32,) * 4, 0, "BSND", False),
+                ((31, 33, 32, 32), 0, "TND", False),  # Only the larger BSND shape fits.
+                ((127,), 128, None, False),
+                ((128,), 128, "TND", False),  # Match scheduled tokens, excluding cached KV.
+                ((127,), 0, None, True),
+                ((128,), 0, "TND", True),
+            )
         for queries, cached, layout, managed in cases:
             batch = len(queries)
             starts = [0]
@@ -148,6 +162,8 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
                 assert manager.misses == misses + 1
             else:
                 assert actual is not None, (queries, cached, layout, managed)
+                if exact_only:
+                    assert manager.last_prefill_replay == (layout, ids.numel())
                 torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
                 if layout == "TND":
                     _, bucket = manager.last_prefill_replay

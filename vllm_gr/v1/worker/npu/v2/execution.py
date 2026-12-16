@@ -420,12 +420,13 @@ class AscendBeamRuntime:
                     raise UserKVGraphReplayRejected(
                         "user_kv requires a live xllm Beam Decode FULL graph"
                     )
-                # An oversized Prefill can use the compiled model with ACL Graph disabled.
+                # Exact-only misses use the same eager path even above the largest bucket.
                 compile_only = (
                     graph is not None
                     and isinstance(metadata, AscendAttentionMetadata)
                     and bool(graph.buckets)
                     and input_ids.numel() > graph.buckets[-1]
+                    and not self.gr.deployment.npu_prefill_exact_only
                 )
                 hidden = self._forward_hidden(
                     input_ids, position_ids, metadata, compile_only=compile_only

@@ -690,6 +690,7 @@ class AscendGraphManager:
         counts = [y - x for x, y in zip(starts, starts[1:])]
         batch = len(counts)
         total = ids.numel()
+        exact_only = self.gr.deployment.npu_prefill_exact_only
         if user_kv_prefill_tokens is not None:
             # Managed Prefill uses the exact live TND geometry, including on
             # a cold miss. Never select BSND or extend the last query row.
@@ -707,11 +708,14 @@ class AscendGraphManager:
                 return None
         elif counts == list(metadata.seq_lens):
             for capacity, b in self.bsnd_specs:
+                # Together with the per-row bound, equality rules out padding in every lane.
+                if exact_only and capacity != total:
+                    continue
                 if b == batch and max(counts) <= capacity // batch:
                     entry = self.prefill.get(("BSND", capacity, batch))
                     if entry is not None and entry.ready:
                         return self._replay_bsnd(entry, ids, positions, metadata, counts)
-        buckets = (total,) if user_kv_prefill_tokens is not None else self.buckets
+        buckets = (total,) if exact_only or user_kv_prefill_tokens is not None else self.buckets
         for bucket in buckets:
             if bucket < total:
                 continue

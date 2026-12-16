@@ -49,9 +49,17 @@ FIA reads the projected Q/K/V for this Prefill.
 | The batch exceeds the captured request limit | Skip BSND and every TND bucket; both layouts share the graph manager's `max_batch` limit. |
 | A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
-| An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
+| An ordinary Prefill misses every bucket, exceeds the largest effective TND bucket and exact-only replay is disabled | Run the compiled model with ACL Graph replay disabled. |
 | Any other Prefill miss | Use eager Prefill. |
 | A capture fails | Propagate the error and fail startup. |
+
+With `gr.npu_prefill_exact_only: true`, BSND is eligible only when every
+prompt fills its region. Otherwise try TND with exactly the total number of
+scheduled query tokens, excluding any cached prefix. An ordinary miss uses
+eager Prefill, including above the largest bucket. User-history KV keeps its
+existing exact TND requirement and rejection behavior. The switch affects
+replay selection only. It does not change capture sizes or guarantee identical
+scores across different batch sizes or attention layouts.
 
 If an attention task update fails after it starts, the error propagates and
 later replays raise a `RuntimeError` until the worker restarts.

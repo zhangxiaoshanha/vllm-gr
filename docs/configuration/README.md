@@ -265,6 +265,25 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Exact Ascend Prefill replay
+
+Set `gr.npu_prefill_exact_only: true` to avoid adding padding rows to an
+Ascend Beam Prefill. This can reduce shape-dependent score differences
+relative to eager execution. The default is `false`, which allows padding.
+
+```yaml
+gr:
+  npu_prefill_exact_only: true
+  prefill_token_buckets: [128, 165, 256]
+```
+
+For example, five prompts with 33 scheduled tokens each can replay the
+165-token TND graph. Without that capture, the same ordinary Prefill runs
+eagerly. Include the other buckets you need when replacing the list. More
+misses can increase latency. Decode graph selection is unchanged.
+See [Ascend Prefill dispatch](../design/feature/npu_prefill_bsnd.md) for
+BSND and User-history KV rules.
+
 ### xLLM fixed-width Beam decision
 
 On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to

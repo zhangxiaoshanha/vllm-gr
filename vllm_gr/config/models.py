@@ -83,6 +83,7 @@ class DeploymentOptions:
     """Allowed prompt counts per Beam request across all backends, including eager mode."""
     prefill_kv_bound: int | None = None
     npu_bsnd_capture_specs: str = ""
+    npu_prefill_exact_only: bool = False
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
     head_slice_min_rows: int = 1024
@@ -147,6 +148,7 @@ class DeploymentOptions:
         for key in (
             "beam_only",
             "prefill_graph_enabled",
+            "npu_prefill_exact_only",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):

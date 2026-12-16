@@ -1070,12 +1070,13 @@ def test_ascend_projection_keeps_model_compute_logits_overrides(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("has_graph", "tokens", "graph_hit", "compiled"),
+    ("has_graph", "tokens", "graph_hit", "exact_only", "compiled"),
     [
-        (True, 8193, False, True),
-        (True, 8192, False, False),
-        (True, 8192, True, False),
-        (False, 8193, False, False),
+        (True, 8193, False, False, True),
+        (True, 8193, False, True, False),
+        (True, 8192, False, False, False),
+        (True, 8192, True, False, False),
+        (False, 8193, False, False, False),
     ],
 )
 def test_ascend_prefill_forward_beyond_graph_buckets(
@@ -1083,6 +1084,7 @@ def test_ascend_prefill_forward_beyond_graph_buckets(
     has_graph: bool,
     tokens: int,
     graph_hit: bool,
+    exact_only: bool,
     compiled: bool,
 ) -> None:
     pytest.importorskip("vllm_ascend")
@@ -1093,7 +1095,8 @@ def test_ascend_prefill_forward_beyond_graph_buckets(
 
     monkeypatch.setattr(vllm_config, "set_current_vllm_config", lambda _: nullcontext())
     runtime = AscendBeamRuntime(
-        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), GRConfig()
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")),
+        GRConfig(deployment=DeploymentOptions(npu_prefill_exact_only=exact_only)),
     )
     ids = tuple(range(tokens))
     hidden = torch.arange(tokens, dtype=torch.float32).view(tokens, 1)
