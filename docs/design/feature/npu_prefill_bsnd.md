@@ -53,6 +53,14 @@ FIA reads the projected Q/K/V for this Prefill.
 | Any other Prefill miss | Use eager Prefill. |
 | A capture fails | Propagate the error and fail startup. |
 
+With `gr.npu_beam_consistency: true`, the TND capture reserves one extra
+sequence for padding. On a padded replay, the last real request keeps its
+original query and KV lengths. The extra sequence uses only graph-owned
+scratch pages and contributes no logits. It cannot admit another request.
+Exact replays, including User-history KV, need no extra sequence. The KV
+bound also applies to the scratch sequence. BSND captures are incompatible
+with this option.
+
 If an attention task update fails after it starts, the error propagates and
 later replays raise a `RuntimeError` until the worker restarts.
 

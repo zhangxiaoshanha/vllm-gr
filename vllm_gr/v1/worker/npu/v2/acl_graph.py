@@ -218,6 +218,8 @@ class AscendGraphManager:
         max_tokens = scheduler.max_num_batched_tokens
         batch_limit = beam_execution_batch_limit(scheduler)
         self.max_batch = min(max(gr.deployment.beam_batch_sizes), batch_limit)
+        # Reserve a scratch sequence for padding, never an extra user request.
+        self.tnd_rows = self.max_batch + int(gr.deployment.npu_beam_consistency)
         self.max_kvlen = min(max_context, gr.deployment.prefill_kv_bound or max_context)
         self.steps = max(0, gr.beam_max_decode_steps - 1)
         widths = set(options.get("decode_graph_widths") or ())
@@ -325,6 +327,7 @@ class AscendGraphManager:
             "decode_shapes": [list(shape) for shape in self.decode_shapes],
             "piecewise_shape": list(self.piecewise_shape) if self.piecewise_shape else None,
             "max_batch": self.max_batch,
+            "tnd_rows": self.tnd_rows,
             "max_kvlen": self.max_kvlen,
             "steps": self.steps,
             "cols": self.cols,
@@ -509,7 +512,7 @@ class AscendGraphManager:
             shared_workspaces: list[torch.Tensor] = []
             for total in group:
                 self._capture_prefill(
-                    "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
+                    "TND", total, min(total, self.tnd_rows), shared_workspaces=shared_workspaces
                 )
 
     def _capture(self, entry, metadata):
@@ -562,7 +565,7 @@ class AscendGraphManager:
         scratch_slots = torch.arange(
             scratch_base, scratch_base + total, dtype=torch.int32, device=self.device
         )
-        table = torch.zeros((self.max_batch, self.cols), dtype=torch.int32, device=self.device)
+        table = torch.zeros((self.tnd_rows, self.cols), dtype=torch.int32, device=self.device)
         entry = PrefillGraph(
             layout,
             total,
@@ -723,7 +726,13 @@ class AscendGraphManager:
                 or batch > self.max_batch
             ):
                 continue
-            q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket)
+            query_starts, seq_lens = starts, metadata.seq_lens
+            if self.gr.deployment.npu_beam_consistency and total < bucket:
+                # Extending a real request can change FIA reductions for its
+                # valid rows. Append a zero-length sequence to own all padding.
+                query_starts = (*starts, total)
+                seq_lens = (*seq_lens, 0)
+            q_ends, kv_lens = padded_tnd_lengths(query_starts, seq_lens, bucket)
             if max(kv_lens) > entry.max_kvlen or metadata.block_table.shape[1] > self.cols:
                 continue
             cache = self.runner.kv_cache
@@ -733,7 +742,7 @@ class AscendGraphManager:
                 entry.positions[total:].zero_()
                 # Route padding before the page boundary to unused scratch slots.
                 # Start the remaining writes at the first appended scratch page.
-                page_boundary = min(bucket, total + (-metadata.seq_lens[-1] % block_size))
+                page_boundary = min(bucket, total + (-seq_lens[-1] % block_size))
                 new_slots = bucket - page_boundary
                 entry.slots[total:page_boundary].copy_(
                     entry.scratch_slots[new_slots : bucket - total]
@@ -742,12 +751,12 @@ class AscendGraphManager:
             entry.ids[:total].copy_(ids)
             entry.positions[:total].copy_(positions)
             entry.slots[:total].copy_(metadata.slot_mapping)
-            table = entry.block_table[:batch]
+            table = entry.block_table[: len(kv_lens)]
             cols = metadata.block_table.shape[1]
-            table[:, :cols].copy_(metadata.block_table)
+            table[:batch, :cols].copy_(metadata.block_table)
             if cols < self.cols:
                 table[:, cols:].zero_()
-            old_pages = (metadata.seq_lens[-1] + block_size - 1) // block_size
+            old_pages = (seq_lens[-1] + block_size - 1) // block_size
             new_pages = (kv_lens[-1] + block_size - 1) // block_size
             if new_pages > old_pages:
                 table[-1, old_pages:new_pages].copy_(

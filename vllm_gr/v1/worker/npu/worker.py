@@ -46,6 +46,13 @@ class AscendGRWorker(NPUWorker):
 
         require_v2_model_runner(self.vllm_config)
         gr = GRConfig.from_vllm_config(self.vllm_config)
+        if gr.beam_max_width is not None and gr.deployment.npu_beam_consistency:
+            import torch_npu
+
+            # Set once before model load and capture. The setting is process-wide
+            # and must agree between eager execution and graph replay.
+            torch_npu.npu.set_deterministic_level(3)
+            logger.info("Enabled TorchNPU deterministic level 3 for this Ascend Beam worker")
         runner = super()._make_model_runner()
         if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
             return runner

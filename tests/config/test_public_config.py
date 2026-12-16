@@ -377,6 +377,13 @@ def test_step_widths_and_capacity(tmp_path: Path) -> None:
         ({"beam_width": [4], "candidate_width": [4], "result_width": 5}, "result_width"),
         ({"beam_width": 4, "candidate_width": 4}, "nonempty list"),
         ({"dense_prefill": "flash"}, "gr.dense_prefill"),
+        ({"npu_beam_consistency": "false"}, "gr.npu_beam_consistency"),
+        ({"npu_beam_consistency": 1}, "gr.npu_beam_consistency"),
+        ({"npu_beam_consistency": None}, "gr.npu_beam_consistency"),
+        (
+            {"npu_beam_consistency": True, "npu_bsnd_capture_specs": "256,2"},
+            "gr.npu_beam_consistency",
+        ),
         ({"prefix_min_chain_us": -1}, "gr.prefix_min_chain_us"),
         ({"prefix_min_chain_us": float("nan")}, "gr.prefix_min_chain_us"),
     ],
@@ -386,6 +393,27 @@ def test_invalid_gr_settings_fail_with_field_names(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         gr_config_from_mapping({"gr": settings})
+
+
+def test_npu_beam_consistency_reaches_worker(tmp_path: Path) -> None:
+    from vllm_gr.entrypoints.cli.serve import GRServeSubcommand
+    from vllm_gr.entrypoints.cli.serve_config import GRArgumentParser
+
+    assert load_gr_config().deployment.npu_beam_consistency is False
+    path = tmp_path / "consistency.yaml"
+    path.write_text("gr:\n  npu_beam_consistency: true\n")
+    config = load_gr_config(path)
+    assert config.deployment.npu_beam_consistency is True
+    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    override = {"npu_beam_consistency": False}
+    assert load_gr_config(path, overrides=override).deployment.npu_beam_consistency is False
+
+    parser = GRArgumentParser()
+    GRServeSubcommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    args = ["serve", str(tmp_path), "--config", str(path)]
+    for extra, expected in [([], True), (["--gr-config", json.dumps(override)], False)]:
+        host, _, _ = GRServeSubcommand.prepare_args(parser.parse_args(args + extra))
+        assert GRConfig.from_vllm_config(host).deployment.npu_beam_consistency is expected
 
 
 def test_cli_and_python_apply_one_document_once(

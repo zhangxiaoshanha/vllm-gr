@@ -113,3 +113,4 @@ gr:
   npu_decode_execution: null               # null: xllm when xllm-ops is available, else cascade; explicit xllm/cascade allowed.
   npu_xllm_beam_decision: true             # Use xLLM selection and grouped KV reorder for supported Ascend V2 Beam shapes.
   npu_stage_lm_head: true                  # Allow stage-specific SID LM heads on NPU.
+  npu_beam_consistency: false              # Worker-wide TorchNPU level 3 and isolated TND padding. Requires no BSND captures.

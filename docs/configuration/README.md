@@ -265,6 +265,29 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Ascend Beam consistency
+
+Enable `gr.npu_beam_consistency` to reduce differences between eager and
+padded TND Beam Prefill on Ascend. The default is `false`.
+
+```yaml
+gr:
+  npu_beam_consistency: true
+```
+
+The Beam worker sets TorchNPU deterministic level 3 before building the
+model runner. This is a process-wide setting that also affects eager and
+Decode operations. Use a dedicated worker process with the supported
+TorchNPU and CANN stack. Restart the worker to change modes. Avoid other
+changes to deterministic algorithms in the same process.
+
+Compare eager and graph outputs with the setting enabled on both sides.
+Changing modes can change scores or ranking. Validate recommendation quality
+and latency on your own inputs before deployment. This option does not
+guarantee batch invariance across different requests, models or devices.
+Leave `gr.npu_bsnd_capture_specs` empty. See
+[Ascend Prefill dispatch](../design/feature/npu_prefill_bsnd.md).
+
 ### xLLM fixed-width Beam decision
 
 On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to

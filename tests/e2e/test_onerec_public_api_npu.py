@@ -255,6 +255,8 @@ def _run_traced_case(
     prompts: list[list[int]],
     legal: set[tuple[int, int, int]],
     label: str,
+    *,
+    padded_bucket: int | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
     llm.collective_rpc("onerec_npu_trace_start")
     try:
@@ -280,7 +282,12 @@ def _run_traced_case(
     assert prefill["input_ids"][:actual] == expected_tokens, label
     assert prefill["positions"][:actual] == expected_positions, label
     assert len(set(prefill["input_request_ids"])) == len(prompts), label
-    if not _padded_prefill_requested(os.environ):
+    if padded_bucket is not None:
+        assert actual < padded_bucket, label
+        eager = prefill["enforce_eager"]
+        assert prefill["padded_tokens"] == (actual if eager else padded_bucket), label
+        assert prefill["gr_prefill_replay_delta"] == ({} if eager else {str(padded_bucket): 1})
+    elif not _padded_prefill_requested(os.environ):
         _assert_exact_prefill(prefill, label)
     return outputs, events
 
@@ -731,6 +738,43 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         )
 
 
+def _run_consistent_prefill(work_dir: Path) -> None:
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    tokenizer, legal, config, kwargs = _onerec_setup(work_dir, graph=True)
+    config.update(
+        npu_beam_consistency=True,
+        prefill_token_buckets=[256, 384, 512],
+        beam_batch_sizes=[1, 2, 4, 5, 8],
+        beam_graph_enabled=True,
+        decode_graph_batch_size=2,
+    )
+    kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
+    short = _comparison_prompts(tokenizer, exact_prefill=True)
+    cases = [
+        ([short[i % 2][:32] for i in range(5)], 256),
+        (_comparison_prompts(tokenizer, exact_prefill=False), 384),
+        ([_prompt_tokens(tokenizer, 238) for _ in range(2)], 512),
+    ]
+    references = {}
+    for eager in (True, False):
+        with GRLLM(
+            gr=config, attention_config={"backend": "CUSTOM"}, enforce_eager=eager, **kwargs
+        ) as llm:
+            for prompts, bucket in cases:
+                label = f"consistent Prefill B={len(prompts)} bucket={bucket}"
+                outputs, trace = _run_traced_case(
+                    llm, tokenizer, prompts, legal, label, padded_bucket=bucket
+                )
+                assert trace[0]["enforce_eager"] is eager
+                if eager:
+                    references[bucket] = outputs
+                else:
+                    _assert_batch_equal(references[bucket], outputs, label)
+                    if len(prompts) == 2:
+                        assert all(event["runtime_mode"] == "FULL" for event in trace[1:])
+
+
 def _run_user_kv_graph(work_dir: Path) -> None:
     from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
     from vllm_gr.entrypoints.gr import GRLLM
@@ -921,6 +965,14 @@ def test_onerec_npu_graph_shape_switch(tmp_path: Path) -> None:
     _run_subprocess(tmp_path, mode="--graph")
 
 
+@pytest.mark.l4
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(660)
+def test_onerec_npu_consistent_padded_prefill(tmp_path: Path) -> None:
+    _run_subprocess(tmp_path, mode="--consistent-prefill")
+
+
 @pytest.mark.l2
 @pytest.mark.model_test
 @pytest.mark.slow
@@ -939,7 +991,9 @@ def test_onerec_npu_user_kv_graph_b1(tmp_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    if "--user-kv" in sys.argv[2:]:
+    if "--consistent-prefill" in sys.argv[2:]:
+        _run_consistent_prefill(Path(sys.argv[1]))
+    elif "--user-kv" in sys.argv[2:]:
         _run_user_kv_graph(Path(sys.argv[1]))
     elif "--parity-offline" in sys.argv[2:] or "--parity-online" in sys.argv[2:]:
         _run_npu_ready_parity(Path(sys.argv[1]), online="--parity-online" in sys.argv[2:])

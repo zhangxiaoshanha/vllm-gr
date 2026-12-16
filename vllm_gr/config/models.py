@@ -95,6 +95,7 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    npu_beam_consistency: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -147,6 +148,7 @@ class DeploymentOptions:
         for key in (
             "beam_only",
             "prefill_graph_enabled",
+            "npu_beam_consistency",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):
@@ -169,6 +171,8 @@ class DeploymentOptions:
             raise ValueError("gr.dense_prefill must be off, fa2 or cudnn")
         if not isinstance(self.npu_bsnd_capture_specs, str):
             raise ValueError("gr.npu_bsnd_capture_specs requires a string")
+        if self.npu_beam_consistency and self.npu_bsnd_capture_specs:
+            raise ValueError("gr.npu_beam_consistency requires TND Prefill without BSND captures")
         if self.prefix_calibration_path is not None and not isinstance(
             self.prefix_calibration_path, str
         ):

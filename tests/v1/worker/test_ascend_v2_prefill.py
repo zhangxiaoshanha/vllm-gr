@@ -14,9 +14,12 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("max_model_len", "enable_bsnd"), [(8192, True), (256, True), (256, False)]
+    ("max_model_len", "enable_bsnd", "consistent"),
+    [(8192, True, False), (256, True, False), (256, False, False), (256, False, True)],
 )
-def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bsnd: bool) -> None:
+def test_prefill_graph_cached_kv_boundary_and_bsnd(
+    max_model_len: int, enable_bsnd: bool, consistent: bool
+) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is unavailable")
@@ -36,6 +39,7 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
         beam_graph_enabled=False,
         deployment=DeploymentOptions(
             prefill_graph_enabled=True,
+            npu_beam_consistency=consistent,
             prefill_token_buckets=(128, 512),
             beam_batch_sizes=(1, 2, 4) if enable_bsnd else (1, 2),
         ),
@@ -118,6 +122,14 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
         cases = long_context_cases if max_model_len == 8192 else multi_request_cases
         if not enable_bsnd:
             cases = (((190,), 0, "TND", False), ((256, 256), 0, "TND", False))
+        if consistent:
+            cases = (
+                ((190,), 0, "TND", False),
+                ((200, 200), 0, "TND", False),  # A full batch plus a scratch sequence.
+                ((100, 100), 128, "TND", False),  # Extending the last KV would exceed 256.
+                ((256, 256), 0, "TND", False),
+                ((127,), 0, None, True),  # User KV still requires exact TND.
+            )
         for queries, cached, layout, managed in cases:
             batch = len(queries)
             starts = [0]
@@ -151,7 +163,7 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
                 torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
                 if layout == "TND":
                     _, bucket = manager.last_prefill_replay
-                    if not enable_bsnd:
+                    if not enable_bsnd and not consistent:
                         assert bucket == 256 * batch
                     entry = manager.prefill[("TND", bucket, 0)]
                     total = ids.numel()
@@ -165,6 +177,13 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
                     old_pages = (last_length + block_size - 1) // block_size
                     row = entry.block_table[batch - 1].tolist()
                     assert row[:old_pages] == table[-1, :old_pages].tolist()
+                    if consistent and padding_slots:
+                        assert entry._last_update_signature[1:3] == (
+                            (*starts[1:], bucket),
+                            (*meta.seq_lens, bucket - total),
+                        )
+                        row = entry.block_table[batch].tolist()
+                        last_length = old_pages = 0
                     for position, slot in enumerate(padding_slots, start=last_length):
                         page, offset = divmod(position, block_size)
                         if page >= old_pages:
