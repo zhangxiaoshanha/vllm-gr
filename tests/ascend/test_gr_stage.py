@@ -583,6 +583,19 @@ def test_sid4_native_eager_dispatch(
         **kwargs: Any,
     ) -> torch.Tensor:
         assert kwargs["logits_projection"] is None
+        if isinstance(metadata, native.BeamDecodeMetadata):
+            # Write tagged K/V rows, then check inherited history on the next
+            # Decode, including the reorder after the third SID selection.
+            step = metadata.decode_step
+            for offset, cache in enumerate(metadata.suffix_caches["layer"]):
+                history = cache[:, :, 0, :, 0]
+                assert history.shape == (2, 4, 3)
+                if step:
+                    beams = runner.beam_execution.beams
+                    valid = beams.valid_mask
+                    expected = beams.sequences[:, :, :step] + offset
+                    assert torch.equal(history[:, :, :step][valid], expected[valid])
+                history[:, :, step].copy_(tokens.reshape(2, 4) + offset)
         return torch.zeros(len(logits_indices), 16)
 
     runner._forward = forward

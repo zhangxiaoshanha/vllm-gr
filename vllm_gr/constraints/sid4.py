@@ -13,8 +13,15 @@ from numpy.typing import NDArray
 
 from vllm_gr.config.models import SID4_TABLE_FORMAT, ConstraintTableSpec
 from vllm_gr.config.validation import validate_tokenizer_digest
-from vllm_gr.constraints.artifact import _parse_safetensors_header, _read_artifact, _sha256_bytes
-from vllm_gr.constraints.table import MAX_CONSTRAINT_TABLE_BYTES, ConstraintTableMetadata
+from vllm_gr.constraints.artifact import (
+    _parse_safetensors_header,
+    _read_artifact,
+    _sha256_bytes,
+)
+from vllm_gr.constraints.table import (
+    MAX_CONSTRAINT_TABLE_BYTES,
+    ConstraintTableMetadata,
+)
 
 
 @dataclass(frozen=True)

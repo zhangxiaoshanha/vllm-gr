@@ -12,7 +12,11 @@ import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
-from vllm_gr.config.models import SID4_TABLE_FORMAT, ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.config.models import (
+    SID4_TABLE_FORMAT,
+    ConstraintBackendKind,
+    runtime_constraint_table,
+)
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 

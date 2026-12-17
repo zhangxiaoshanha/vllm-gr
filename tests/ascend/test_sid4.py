@@ -14,7 +14,11 @@ import torch
 
 from tests.ascend.sid_reference import SIDReference
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import SID4_TABLE_FORMAT, ConstraintBackendKind, ConstraintTableSpec
+from vllm_gr.config.models import (
+    SID4_TABLE_FORMAT,
+    ConstraintBackendKind,
+    ConstraintTableSpec,
+)
 from vllm_gr.config.parser import gr_config_from_mapping
 from vllm_gr.constraints.backend import ConstraintMetadata, HostRoots, SelectionRequest
 from vllm_gr.constraints.sid4 import build_sid4_artifact, load_sid4_table
@@ -81,6 +85,31 @@ def test_sid4_config_and_artifact_guards(tmp_path: Path) -> None:
     for path in [(1, 2, 3), (1, 2, 3, 4, 5), (1, 2, 3, 16), (1, 2, 3, -1)]:
         with pytest.raises(ValueError, match="four"):
             build_sid4_artifact([[path]], vocab_size=16, tokenizer_digest=_DIGEST)
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_sid4_rejects_noncanonical_rows(tmp_path: Path) -> None:
+    import numpy as np
+    from safetensors.numpy import save
+
+    spec = _spec(tmp_path)
+    assert spec.path is not None
+    rows = [
+        ([[0, 1, 2, 3, 4], [2, 1, 2, 3, 5]], "contiguous"),
+        ([[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]], "duplicate"),
+        ([[0, 1, 2, 3, 4], [0, 1, 2, 3, 2]], "sorted"),
+        ([[0, 1, 2, 3, 16]], "vocabulary"),
+    ]
+    for paths, error in rows:
+        data = save(
+            {"paths": np.array(paths, dtype=np.int32)},
+            metadata={"format": SID4_TABLE_FORMAT, "vocab_size": "16", "tokenizer_digest": _DIGEST},
+        )
+        Path(spec.path).write_bytes(data)
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        with pytest.raises(ValueError, match=error):
+            load_sid4_table(replace(spec, artifact_digest=digest), 16)
 
 
 @pytest.mark.cpu_test  # type: ignore[misc]
