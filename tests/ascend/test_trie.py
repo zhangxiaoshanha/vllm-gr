@@ -103,6 +103,75 @@ def test_trie_config_and_artifact_guards(tmp_path: Path) -> None:
 
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
+def test_trie_bytes_are_reproducible(tmp_path: Path) -> None:
+    from safetensors.numpy import load
+
+    spec = _spec(tmp_path)
+    assert spec.path is not None
+    original = Path(spec.path).read_bytes()
+    paths = load(original)["paths"]
+    assert paths.tolist() == [[r, *sid] for r, catalog in enumerate(_CATALOGS) for sid in catalog]
+    reordered = [list(reversed(catalog)) + catalog[:1] for catalog in _CATALOGS]
+    for _ in range(8):
+        assert build_trie_artifact(reordered, vocab_size=16, tokenizer_digest=_DIGEST) == original
+
+    wrong = original.replace(b"constraint_trie_v1", b"constraint_trie_v2")
+    Path(spec.path).write_bytes(wrong)
+    with pytest.raises(ValueError, match="format"):
+        load_trie_artifact(
+            replace(spec, artifact_digest="sha256:" + hashlib.sha256(wrong).hexdigest()), 16
+        )
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("reverse", [False, True])  # type: ignore[misc]
+def test_trie_profile_covers_widest_root_at_each_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    from vllm_gr.platforms.npu import candidates
+    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+
+    catalogs = [
+        [(a, 2, c, 4) for a in range(3) for c in range(5)],
+        [(1, b, 3, d) for b in range(4) for d in range(7)],
+    ]
+    if reverse:
+        catalogs.reverse()
+    spec = _spec(tmp_path)
+    assert spec.path is not None
+    data = build_trie_artifact(catalogs, vocab_size=16, tokenizer_digest=_DIGEST)
+    Path(spec.path).write_bytes(data)
+    layout = load_trie_artifact(
+        replace(spec, artifact_digest="sha256:" + hashlib.sha256(data).hexdigest()), 16
+    )
+    assert layout.meta.max_degrees == (3, 4, 5, 7)
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(layout, device=device, max_rows=16, max_top_k=4)
+    shapes = []
+    original = candidates.select_unconstrained_candidates
+
+    def observe(logits: torch.Tensor, temperatures: torch.Tensor, top_k: int) -> object:
+        shapes.append(tuple(logits.shape))
+        return original(logits, temperatures, top_k)
+
+    monkeypatch.setattr(candidates, "select_unconstrained_candidates", observe)
+    runner = SimpleNamespace(
+        device=device,
+        beam_execution=SimpleNamespace(gr_config=GRConfig(beam_max_width=4)),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                get_vocab_size=lambda: 16, dtype=torch.float32, head_dtype=None
+            )
+        ),
+    )
+    _profile_constraint_selection(runner, backend)
+    assert shapes == [(16, 3), (16, 4), (16, 5), (16, 7)]
+    backend.close()
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
 def test_trie_rejects_noncanonical_rows(tmp_path: Path) -> None:
     import numpy as np
     from safetensors.numpy import save
@@ -269,7 +338,25 @@ def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, 
 def test_trie_readiness_checks_every_root_and_closes_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    table = load_trie_artifact(_spec(tmp_path, 6), 16)
+    import weakref
+    from functools import partial
+
+    from vllm_gr.constraints import loader
+
+    spec = _spec(tmp_path, 6)
+    layouts: list[weakref.ReferenceType[object]] = []
+
+    def watch_layout(config: ConstraintTableSpec, vocab_size: int) -> object:
+        table = load_trie_artifact(config, vocab_size)
+        layouts.append(weakref.ref(table))
+        return table
+
+    platform = SimpleNamespace(
+        backend_id="ascend",
+        create_constraint_backend=partial(AscendConstraintBackend, defer_readiness=True),
+    )
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda: platform)
+    monkeypatch.setattr(loader, "load_trie_artifact", watch_layout)
     original = AscendConstraintBackend.select_for_readiness
     visits: list[tuple[int, int]] = []
     failed: list[AscendConstraintBackend] = []
@@ -277,6 +364,7 @@ def test_trie_readiness_checks_every_root_and_closes_on_failure(
     def check(
         self: AscendConstraintBackend, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> object:
+        assert layouts[-1]() is None
         assert metadata.trie_ids is not None
         key = (int(metadata.trie_ids[0]), metadata.current_step)
         visits.append(key)
@@ -288,6 +376,8 @@ def test_trie_readiness_checks_every_root_and_closes_on_failure(
 
     monkeypatch.setattr(AscendConstraintBackend, "select_for_readiness", check)
     with pytest.raises(RuntimeError, match="padding"):
-        AscendConstraintBackend(table, device=torch.device("cpu"), max_rows=4, max_top_k=4)
+        loader.load_constraint_backend(
+            spec, device=torch.device("cpu"), vocab_size=16, dtype=torch.float32, max_rows=4
+        )
     assert visits == [(root, step) for root in range(2) for step in range(6)]
     assert failed[0].state.name == "CLOSED"

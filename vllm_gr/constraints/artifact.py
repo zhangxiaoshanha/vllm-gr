@@ -266,8 +266,6 @@ def build_trie_artifact(
     catalogs: Sequence[Sequence[Sequence[int]]], *, vocab_size: int, tokenizer_digest: str
 ) -> bytes:
     """Return safetensors bytes for pretokenized SIDs, one catalog per root."""
-    from safetensors.numpy import save
-
     if not catalogs or not all(catalogs):
         raise ValueError("Trie layout requires nonempty catalogs")
     if type(vocab_size) is not int or not 0 < vocab_size <= np.iinfo(np.int32).max:
@@ -290,15 +288,23 @@ def build_trie_artifact(
     paths = np.unique(np.asarray(rows, dtype=np.int32), axis=0)
     if paths.nbytes > MAX_CONSTRAINT_TABLE_BYTES:
         raise ValueError("Trie table exceeds the payload limit")
-    return save(
-        {"paths": paths},
-        metadata={
-            "format": TRIE_TABLE_FORMAT,
-            "depth": str(depth),
-            "vocab_size": str(vocab_size),
-            "tokenizer_digest": tokenizer_digest,
-        },
+    header = _encode_header(
+        {
+            "__metadata__": {
+                "format": TRIE_TABLE_FORMAT,
+                "depth": str(depth),
+                "vocab_size": str(vocab_size),
+                "tokenizer_digest": tokenizer_digest,
+            },
+            "paths": {
+                "dtype": "I32",
+                "shape": list(paths.shape),
+                "data_offsets": [0, paths.nbytes],
+            },
+        }
     )
+    payload = np.ascontiguousarray(paths, dtype="<i4")
+    return b"".join((len(header).to_bytes(8, "little"), header, memoryview(payload).cast("B")))
 
 
 def load_trie_artifact(config: ConstraintTableSpec, vocab_size: int) -> TrieLayout:
@@ -427,11 +433,6 @@ def _build_artifact_header(table: ConstraintTable) -> bytes:
     }
     if table.metadata.format == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         metadata["trie_count"] = str(table.metadata.trie_count)
-    # safetensors.numpy.save currently routes metadata through a hash map, so
-    # repeated calls can emit a different JSON-key order and therefore a
-    # different whole-file digest. Build the small safetensors header directly
-    # in ABI order. The payload remains standard safetensors; header length is
-    # padded to an 8-byte boundary as required by the format.
     header: dict[str, object] = {"__metadata__": metadata}
     offset = 0
     for name in table.tensor_names:
@@ -445,6 +446,12 @@ def _build_artifact_header(table: ConstraintTable) -> bytes:
             "data_offsets": [offset, offset + tensor.nbytes],
         }
         offset += tensor.nbytes
+    return _encode_header(header)
+
+
+def _encode_header(header: dict[str, object]) -> bytes:
+    # safetensors.numpy.save can reorder metadata keys. Preserve ABI order
+    # for reproducible whole-file digests across builds and online reloads.
     header_bytes = json.dumps(
         header,
         ensure_ascii=False,

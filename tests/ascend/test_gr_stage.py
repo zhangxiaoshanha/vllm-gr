@@ -13,7 +13,7 @@ import pytest
 import torch
 
 if TYPE_CHECKING:
-    from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+    from vllm_gr.constraints.backend import SelectionRequest, SelectionResult
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -407,18 +407,20 @@ class _LeaseTestBackend:
         self.projected.append(stage_index)
         return torch.arange(8, dtype=torch.float32).repeat(hidden_states.shape[0], 1)
 
-    def select_for_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
-    ) -> ConstraintOutput:
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        from vllm_gr.constraints.backend import HostRoots, result_from_output
         from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
 
         assert not self.closed
-        self.selected.append((metadata.current_step, trie_ids))
+        assert isinstance(request.routing, HostRoots)
+        self.selected.append((request.step, request.routing.roots))
         if self.fail_sample:
             raise RuntimeError("injected table selection failure")
         # Candidate legality is covered by test_candidates.py; here we exercise
         # the real native stage lifecycle with a version-observable selector.
-        return select_unconstrained_candidates(logits, metadata.temperatures, metadata.top_k)
+        return result_from_output(
+            select_unconstrained_candidates(logits, request.temperatures, request.top_k)
+        )
 
     def close(self) -> None:
         assert not self.closed
@@ -610,9 +612,36 @@ def test_trie_native_eager_dispatch(
         wrong.write_bytes(
             build_trie_artifact([[(1, 2, 3)], [(3, 2, 1)]], vocab_size=16, tokenizer_digest=digest)
         )
-        active = runner.constraint_backend.current
+        # A rebuild in different row order must be idempotent for a retained version.
+        active = runner.constraint_backend.reload(str(path), "stable")
+        path.write_bytes(
+            build_trie_artifact(
+                [row[::-1] for row in paths], vocab_size=16, tokenizer_digest=digest
+            )
+        )
+        assert runner.constraint_backend.reload(str(path), "stable") is active
+        changed = [paths[0][1:], paths[1]]
+        path.write_bytes(build_trie_artifact(changed, vocab_size=16, tokenizer_digest=digest))
+        with pytest.raises(ValueError, match="different contents"):
+            runner.constraint_backend.reload(str(path), "stable")
         with pytest.raises(ValueError, match="depth"):
             runner.constraint_backend.reload(str(wrong), "different-depth")
+        assert runner.constraint_backend.current is active
+
+        # A wider same-depth replacement must pass the full-batch profile before publication.
+        wider = [paths[0], paths[1] + [(1, 3, 4, 12) + (3,) * (depth - 4)]]
+        path.write_bytes(build_trie_artifact(wider, vocab_size=16, tokenizer_digest=digest))
+
+        def fail_profile(runner: Any, candidate: Any) -> None:
+            assert candidate.profile_roots[3] == 1
+            raise RuntimeError("injected profile failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm_gr.platforms.npu.ops.warmup._profile_constraint_selection", fail_profile
+            )
+            with pytest.raises(RuntimeError, match="injected profile failure"):
+                runner.constraint_backend.reload(str(path), "wider")
         assert runner.constraint_backend.current is active
 
         for generation in (1, 2):

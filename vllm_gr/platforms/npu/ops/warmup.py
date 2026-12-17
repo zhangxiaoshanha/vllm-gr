@@ -9,8 +9,7 @@ import torch
 
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.config.models import TRIE_TABLE_FORMAT
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import ConstraintOutput, HostRoots, SelectionRequest
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
@@ -93,9 +92,12 @@ def _profile_constraint_selection(runner, backend) -> None:
         shapes.append((projection.vocab_size, projection.dtype))
     for vocab, dtype in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        for stage in range(depth if backend.info.table_metadata.format == TRIE_TABLE_FORMAT else 1):
-            metadata = ConstraintMetadata(prefixes, temperatures, stage, k)
-            backend.select_for_rows(logits, metadata, (0,) * rows)
+        # The widest candidate set can belong to a different root at each step.
+        for stage, root in enumerate(backend.profile_roots):
+            backend.select_request(
+                logits,
+                SelectionRequest(prefixes, temperatures, stage, k, HostRoots((root,) * rows)),
+            )
         del logits
 
 
