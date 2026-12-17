@@ -435,7 +435,8 @@ class AscendBeamExecution:
         temperatures = self._temperatures
         if self._active_backend is not None:
             prefixes = torch.zeros(
-                (view.num_execution_rows, self.gr_config.constraint_depth),
+                # Admission has already matched this budget to the loaded layout.
+                (view.num_execution_rows, metadata.beam_params.max_tokens),
                 dtype=torch.int32,
                 device=logits.device,
             )
