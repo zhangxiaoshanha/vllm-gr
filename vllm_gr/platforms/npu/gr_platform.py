@@ -228,6 +228,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             dtype=dtype,
             max_rows=max_rows,
             max_top_k=max_top_k,
+            # The loader owns the host Trie until this upload returns.
+            defer_readiness=table.metadata.format == TRIE_TABLE_FORMAT,
         )
 
     def release_accelerator_memory(self):

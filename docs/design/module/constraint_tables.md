@@ -38,15 +38,20 @@ int32 `paths[N, D + 1]` tensor in safetensors. Each row contains a zero-based
 root ID and D vocabulary IDs. The string metadata fields are `format`, `depth`,
 `tokenizer_digest` and `vocab_size`. The loader checks the file digest,
 metadata, size, shape, ID ranges, root continuity and path ordering before
-constructing device tensors. A table change uses the normal version lease.
+constructing device tensors. Building the same paths in a different order
+or with duplicates produces identical bytes. A table change uses the normal
+version lease.
 
 The device-neutral `TrieLayout` builds D CSR levels. At each level a row represents a distinct
 `(root, prefix)`. Its children are sorted by token ID. An edge's ordinal
 in the level is its child's row index at the next level. This avoids packing
 the entire prefix and root into one integer. The Ascend backend rebases the
 levels per root and reuses host routing, startup probes and version leases.
-At every depth the worker checks one real path per root with the same
-readiness checks as the three-token backend.
+For the Trie path the loader releases the host layout after upload and before
+the readiness probe. Full-batch profiling uses a root with the largest
+branching factor at each step. A replacement that widens a level repeats
+this probe before publication. The worker checks one real path per root at
+every depth using the same readiness checks as the three-token backend.
 
 Each selection starts from the request's root and walks the surviving Beam
 history on device. When a parent is duplicated or reordered, its sequence

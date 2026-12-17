@@ -57,16 +57,18 @@ class TrieLayout:
             levels.append((offsets, tokens))
         if same.any():
             raise ValueError("duplicate Trie path")
+        degrees = tuple(int(np.diff(offsets).max()) for offsets, _ in levels)
         metadata = ConstraintTableMetadata(
             format=TRIE_TABLE_FORMAT,
             artifact_digest=artifact_digest,
             tokenizer_digest=tokenizer_digest,
             vocab_size=vocab_size,
-            max_prefix1_degree=int(np.diff(levels[1][0]).max()),
-            max_prefix2_degree=int(np.diff(levels[2][0]).max()),
+            max_prefix1_degree=degrees[1],
+            max_prefix2_degree=degrees[2],
             total_bytes=paths.nbytes,
             trie_count=int(roots[-1]) + 1,
             depth=len(levels),
+            max_degrees=degrees,
         )
         layout = cls(metadata, tuple(levels))
         layout.validate()
@@ -82,18 +84,24 @@ class TrieLayout:
             m.vocab_size,
             m.max_prefix1_degree,
             m.max_prefix2_degree,
+            m.max_degrees,
         )
 
     def validate(self) -> None:
-        if len(self.levels) != self.metadata.depth:
+        if (
+            len(self.levels) != self.metadata.depth
+            or len(self.metadata.max_degrees) != self.metadata.depth
+        ):
             raise ValueError("Trie depth mismatch")
         nodes = self.metadata.trie_count
-        for offsets, tokens in self.levels:
+        for (offsets, tokens), degree in zip(self.levels, self.metadata.max_degrees, strict=True):
+            widths = np.diff(offsets)
             if (
                 len(offsets) != nodes + 1
                 or offsets[0] != 0
                 or offsets[-1] != len(tokens)
-                or (np.diff(offsets) <= 0).any()
+                or (widths <= 0).any()
+                or widths.max() != degree
             ):
                 raise ValueError("invalid Trie transitions")
             nodes = len(tokens)

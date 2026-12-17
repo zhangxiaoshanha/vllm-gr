@@ -68,6 +68,7 @@ class ConstraintTableMetadata:
     total_bytes: int
     trie_count: int = 1
     depth: int = 3
+    max_degrees: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

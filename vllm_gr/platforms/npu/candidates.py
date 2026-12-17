@@ -419,6 +419,7 @@ class AscendConstraintBackend:
         max_rows: int,
         op: ConstraintOp | None = None,
         dtype: torch.dtype = torch.float32,
+        defer_readiness: bool = False,
     ) -> None:
         if not 1 <= max_top_k <= MAX_CONSTRAINED_TOP_K or max_rows < 1:
             raise ValueError("unsupported Ascend constraint capacity")
@@ -437,16 +438,23 @@ class AscendConstraintBackend:
         self._build_stage_vocab: (
             Callable[[], tuple[ConstraintStageVocabulary | None, int]] | None
         ) = None
+        # Legacy tables use a full-vocabulary probe at step zero.
+        self.profile_roots: tuple[int, ...] = (0,)
         if isinstance(table, TrieLayout):
-            for root in range(table.meta.trie_count):
+            meta = table.meta
+            widest = max(meta.max_degrees)
+            self._chunk = min(max_rows, max(1, (1 << 20) // widest))
+            columns = upload(np.arange(widest, dtype=np.int32))
+            roots = [0] * meta.depth
+            for root in range(meta.trie_count):
                 levels = []
-                for offsets, tokens in table.table_set(root):
+                for step, (offsets, tokens) in enumerate(table.table_set(root)):
                     degree = int(np.diff(offsets).max())
-                    self._chunk = min(self._chunk, max(1, (1 << 20) // degree))
-                    levels.append(
-                        (upload(offsets), upload(tokens), upload(np.arange(degree, dtype=np.int32)))
-                    )
+                    if degree == meta.max_degrees[step]:
+                        roots[step] = root
+                    levels.append((upload(offsets), upload(tokens), columns[:degree]))
                 self._trie_levels.append(tuple(levels))
+            self.profile_roots = tuple(roots)
         else:
             vocab = table.metadata.vocab_size
             for root in range(table.metadata.trie_count):
@@ -483,11 +491,20 @@ class AscendConstraintBackend:
             for root in range(table.metadata.trie_count)
             for case in readiness_cases(table, max_top_k, root)
         )
-        try:
-            self._verify()
-        except BaseException:
-            self.close()
-            raise
+        if not defer_readiness:
+            try:
+                self.verify()
+            except BaseException:
+                self.close()
+                raise
+
+    def verify(self) -> None:
+        """Run the initial probe once, after the factory drops its host layout."""
+        if self._state is not BackendState.INITIALIZING:
+            raise RuntimeError("Ascend readiness requires an initializing backend")
+        self._verify()
+        if self._trie_levels:
+            self._readiness_cases = ()
         self._state = BackendState.READY
 
     def prepare_stage_vocab(self, enabled: bool) -> None:

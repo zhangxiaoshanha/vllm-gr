@@ -417,13 +417,16 @@ def _load_platform_backend(
     platform_backend = platform.create_constraint_backend(
         table, device=device, dtype=dtype, max_rows=max_rows, max_top_k=max_top_k
     )
-    # A ready backend owns its tables until close(). Check metadata before
-    # publishing it to the runner or replacing the active version on reload.
+    metadata = table.metadata
+    del table
+    # Only native Tries use staged upload. Other platform factories return READY.
     try:
+        if config.format == TRIE_TABLE_FORMAT:
+            platform_backend.verify()
         info = platform_backend.info
         if (
             info.backend is not ConstraintBackendKind.PLATFORM
-            or info.table_metadata != table.metadata
+            or info.table_metadata != metadata
             or info.max_rows < max_rows
             or info.max_top_k < max_top_k
             or platform_backend.state is not BackendState.READY
