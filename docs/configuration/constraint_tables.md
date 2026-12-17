@@ -7,7 +7,7 @@ regions served by the same model and tokenizer.
 
 ## Four-token catalogs on native Ascend
 
-Use `constraint_table_sid4_v1` for fixed-width, four-step Eager requests.
+Use `constraint_table_sid4_v1` for fixed-width, four-step requests.
 The checkpoint, tokenizer and catalog must agree on the four generated IDs.
 A three-token model with a synthetic fourth level can exercise the execution
 path but cannot establish recommendation quality.
@@ -38,9 +38,12 @@ print("artifact", "sha256:" + hashlib.sha256(data).hexdigest())
 print("tokenizer", digest)
 ```
 
-Set the native option `enforce_eager=True` in `GRLLM` or pass
-`--enforce-eager` to `vllm serve --gr`. Use the same GR settings for both
-entrypoints and substitute the printed digests.
+Use the following GR settings for both `GRLLM` and `vllm serve --gr` and
+substitute the printed digests. For Eager, pass `enforce_eager=True` or
+`--enforce-eager`. For native graph replay, leave Eager disabled and set
+`gr.beam_graph_enabled` and `gr.prefill_graph_enabled` to `true`.
+Choose `gr.prefill_token_buckets` to cover the scheduled prompt lengths.
+Use exact buckets when comparing scores against Eager.
 
 ```yaml
 gr:
@@ -63,7 +66,7 @@ gr:
 For two prompts, pass `trie_ids=[0, 1]` to `beam_search`. Use
 `max_tokens=4` without boundary tokens, or `max_tokens=6` when requesting
 both a begin and an end token. The runtime uses the full LM head and native
-Beam updates. Stage-specific projections and graph replay are unsupported.
+Beam updates. Stage-specific projections are unsupported.
 The [layout and state transitions](../design/module/constraint_tables.md#four-token-ascend-tables)
 are separate from the three-token formats described below.
 

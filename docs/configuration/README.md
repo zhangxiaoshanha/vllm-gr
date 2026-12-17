@@ -197,7 +197,7 @@ Dynamic schedules support one to three effective steps. Fixed-width
 unconstrained generation on Ascend supports up to six steps, subject to
 the model's KV reorder capacity.
 CUDA has no corresponding six-step limit. The v1 and v2 constraint tables
-require exactly three effective steps. Native Ascend Eager also supports
+require exactly three effective steps. Native Ascend also supports
 [four-token tables](constraint_tables.md#four-token-catalogs-on-native-ascend)
 with fixed widths. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)

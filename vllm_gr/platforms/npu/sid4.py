@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Full-head, eager-only selection for four-level SID catalogs."""
+"""Full-head selection for four-level SID catalogs after the model forward."""
 
 from __future__ import annotations
 

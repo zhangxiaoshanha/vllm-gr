@@ -59,6 +59,11 @@ and normalization cover all legal candidates, including those beyond K.
 The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
 prefix tuples to check the CSR implementation independently.
 
+The graph manager captures the model forward. Selection walks the active
+prefixes after each forward, so a replay never binds a catalog root or Beam
+history. A four-token request has one Prefill stage and three Decode stages.
+The normal batch and width guards apply to all three Decode replays.
+
 ## Request routing
 
 At startup the engine obtains the loaded Trie count from the workers. The input
