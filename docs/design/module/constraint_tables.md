@@ -31,19 +31,22 @@ device operators reject `max_top_k > 256`. See the
 [table validation](../../../vllm_gr/constraints/table.py) and
 [safetensors reader and writer](../../../vllm_gr/constraints/artifact.py).
 
-## Four-token Ascend tables
+## Fixed-depth Ascend Tries
 
-`constraint_table_sid4_v1` stores a single lexicographically sorted, unique
-int32 `paths[N, 5]` tensor in safetensors. Each row contains a zero-based
-root ID and four vocabulary IDs. The string metadata fields are `format`,
+`constraint_trie_v1` stores a single lexicographically sorted, unique
+int32 `paths[N, D + 1]` tensor in safetensors. Each row contains a zero-based
+root ID and D vocabulary IDs. The string metadata fields are `format`, `depth`,
 `tokenizer_digest` and `vocab_size`. The loader checks the file digest,
 metadata, size, shape, ID ranges, root continuity and path ordering before
 constructing device tensors. A table change uses the normal version lease.
 
-The loader builds four CSR levels. At each level a row represents a distinct
+The device-neutral `TrieLayout` builds D CSR levels. At each level a row represents a distinct
 `(root, prefix)`. Its children are sorted by token ID. An edge's ordinal
 in the level is its child's row index at the next level. This avoids packing
-three vocabulary IDs and a root into one integer.
+the entire prefix and root into one integer. The Ascend backend rebases the
+levels per root and reuses host routing, startup probes and version leases.
+At every depth the worker checks one real path per root with the same
+readiness checks as the three-token backend.
 
 Each selection starts from the request's root and walks the surviving Beam
 history on device. When a parent is duplicated or reordered, its sequence
@@ -59,10 +62,9 @@ and normalization cover all legal candidates, including those beyond K.
 The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
 prefix tuples to check the CSR implementation independently.
 
-The graph manager captures the model forward. Selection walks the active
-prefixes after each forward, so a replay never binds a catalog root or Beam
-history. A four-token request has one Prefill stage and three Decode stages.
-The normal batch and width guards apply to all three Decode replays.
+The native Ascend graph captures the model forward. The selector follows
+the current root and Beam history outside capture. A D-token catalog binds
+a suffix bank with D-1 steps, even if the runtime capacity is larger.
 
 ## Request routing
 

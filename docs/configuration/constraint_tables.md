@@ -5,10 +5,11 @@ path in a catalog. Use a single Trie when every prompt uses the same catalog.
 Use a multi-Trie artifact when prompts need different catalogs, such as two
 regions served by the same model and tokenizer.
 
-## Four-token catalogs on native Ascend
+## Fixed-depth Tries on native Ascend
 
-Use `constraint_table_sid4_v1` for fixed-width, four-step requests.
-The checkpoint, tokenizer and catalog must agree on the four generated IDs.
+Use `constraint_trie_v1` for fixed-width requests with three to six
+generated SID tokens. The checkpoint, tokenizer and catalog must agree on
+the depth. Existing three-token v1/v2 tables retain the xLLM fast path.
 A three-token model with a synthetic fourth level can exercise the execution
 path but cannot establish recommendation quality.
 
@@ -22,28 +23,27 @@ from pathlib import Path
 
 from transformers import AutoConfig, AutoTokenizer
 
-from vllm_gr.constraints.sid4 import build_sid4_artifact
+from vllm_gr.constraints.artifact import build_trie_artifact
 from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
-model = "/models/sid4"
+model = "/models/trie"
 tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
 digest = compute_tokenizer_digest(tokenizer)
-data = build_sid4_artifact(
+data = build_trie_artifact(
     [[(1, 3, 4, 5), (1, 3, 4, 7)], [(1, 3, 4, 8), (2, 3, 4, 9)]],
     vocab_size=AutoConfig.from_pretrained(model, local_files_only=True).vocab_size,
     tokenizer_digest=digest,
 )
-Path("sid4.safetensors").write_bytes(data)
+Path("trie.safetensors").write_bytes(data)
 print("artifact", "sha256:" + hashlib.sha256(data).hexdigest())
 print("tokenizer", digest)
 ```
 
-Use the following GR settings for both `GRLLM` and `vllm serve --gr` and
-substitute the printed digests. For Eager, pass `enforce_eager=True` or
-`--enforce-eager`. For native graph replay, leave Eager disabled and set
-`gr.beam_graph_enabled` and `gr.prefill_graph_enabled` to `true`.
-Choose `gr.prefill_token_buckets` to cover the scheduled prompt lengths.
-Use exact buckets when comparing scores against Eager.
+Substitute the digests in the GR settings below. Pass `enforce_eager=True`
+to `GRLLM` or `--enforce-eager` to `vllm serve --gr` for Eager.
+For native graph replay, leave Eager disabled and enable both
+`gr.beam_graph_enabled` and `gr.prefill_graph_enabled`. Use exact
+`gr.prefill_token_buckets` for score comparisons with Eager.
 
 ```yaml
 gr:
@@ -54,20 +54,24 @@ gr:
   worker_decision: true
   constraint_mode: table
   constraint_table:
-    path: /absolute/path/to/sid4.safetensors
+    path: /absolute/path/to/trie.safetensors
     backend: auto
-    format: constraint_table_sid4_v1
+    format: constraint_trie_v1
     max_top_k: 2
     digests:
       artifact: "sha256:<artifact-digest>"
       tokenizer: "sha256:<tokenizer-digest>"
 ```
 
-For two prompts, pass `trie_ids=[0, 1]` to `beam_search`. Use
+Use one width entry per SID token in both schedules. Set `max_decode_steps`
+to at least that depth. Startup and reload reject a different table depth.
+The request budget after excluding boundary tokens must equal the depth.
+
+For two prompts in this four-level example, pass `trie_ids=[0, 1]` to `beam_search`. Use
 `max_tokens=4` without boundary tokens, or `max_tokens=6` when requesting
 both a begin and an end token. The runtime uses the full LM head and native
 Beam updates. Stage-specific projections are unsupported.
-The [layout and state transitions](../design/module/constraint_tables.md#four-token-ascend-tables)
+The [layout and state transitions](../design/module/constraint_tables.md#fixed-depth-ascend-tries)
 are separate from the three-token formats described below.
 
 ## Build

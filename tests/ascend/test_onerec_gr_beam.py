@@ -21,8 +21,11 @@ def test_onerec_gr_beam_eager(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.l3  # type: ignore[misc]
-def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compare real model forwards and synthetic SID4 routing across execution modes."""
+@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
+def test_onerec_synthetic_trie_eager_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Compare real model forwards and synthetic Trie routing across execution modes."""
     import hashlib
 
     model = os.environ.get("ONEREC_MODEL")
@@ -39,8 +42,8 @@ def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.M
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     from vllm_gr import GRLLM
-    from vllm_gr.config.models import SID4_TABLE_FORMAT
-    from vllm_gr.constraints.sid4 import build_sid4_artifact
+    from vllm_gr.config.models import TRIE_TABLE_FORMAT
+    from vllm_gr.constraints.artifact import build_trie_artifact
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
     from vllm_gr.sampling_params import BeamSearchParams
 
@@ -49,27 +52,28 @@ def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.M
     vocab = tokenizer.get_vocab()
 
     def sid(a: int, c: int, fourth: int) -> tuple[int, ...]:
-        # OneRec has three families. Reuse A IDs for synthetic fourth tokens.
+        # OneRec has three families. Reuse A IDs for synthetic deeper tokens.
         return (
             vocab[f"<s_a_{a}>"],
             vocab["<s_b_3>"],
             vocab[f"<s_c_{c}>"],
             vocab[f"<s_a_{fourth}>"],
+            *(vocab[f"<s_a_{fourth + i}>"] for i in range(1, depth - 3)),
         )
 
     catalogs = [
         [sid(1, 4, 5 + i), sid(1, 4, 7 + i), sid(1, 6, 8 + i), sid(2, 4, 9 + i)] for i in range(2)
     ]
-    data = build_sid4_artifact(
+    data = build_trie_artifact(
         catalogs, vocab_size=AutoConfig.from_pretrained(model).vocab_size, tokenizer_digest=digest
     )
-    path = tmp_path / "sid4.safetensors"
+    path = tmp_path / "trie.safetensors"
     path.write_bytes(data)
     gr = {
         "constraint_mode": "table",
         "constraint_table": {
             "path": str(path),
-            "format": SID4_TABLE_FORMAT,
+            "format": TRIE_TABLE_FORMAT,
             "backend": "auto",
             "max_top_k": 4,
             "digests": {
@@ -77,9 +81,9 @@ def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.M
                 "tokenizer": digest,
             },
         },
-        "beam_width": [4] * 4,
-        "candidate_width": [4] * 4,
-        "max_decode_steps": 4,
+        "beam_width": [4] * depth,
+        "candidate_width": [4] * depth,
+        "max_decode_steps": 6,  # Cover a catalog shorter than the startup capacity.
         "beam_batch_sizes": [1, 4],
         "worker_decision": True,
     }
@@ -108,7 +112,9 @@ def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.M
                 "prefill_token_buckets": [32, 128],
             },
         ) as llm:
-            params = BeamSearchParams(beam_width=4, max_tokens=4, temperature=0.7, ignore_eos=True)
+            params = BeamSearchParams(
+                beam_width=4, max_tokens=depth, temperature=0.7, ignore_eos=True
+            )
             batches = []
             for batch in (1, 4, 1):
                 roots = [i % 2 for i in range(batch)]
@@ -122,7 +128,7 @@ def test_onerec_synthetic_sid4_eager_graph(tmp_path: Path, monkeypatch: pytest.M
                 if graph:
                     after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
                     assert after["replays"]["TND"] - before["replays"]["TND"] == 1, after
-                    assert after["full_dispatches"] - before["full_dispatches"] == 3, after
+                    assert after["full_dispatches"] - before["full_dispatches"] == depth - 1, after
                     assert after["fallbacks"] == before["fallbacks"], after
                 for output, root in zip(result, roots, strict=True):
                     assert len(output.sequences) == 4

@@ -15,12 +15,15 @@ from numpy.typing import NDArray
 from vllm_gr.config.models import (
     DEFAULT_DEPLOYMENT,
     MAX_CONSTRAINT_CANDIDATE_WIDTH,
-    SID4_TABLE_FORMAT,
+    TRIE_TABLE_FORMAT,
     ConstraintBackendKind,
     ConstraintTableSpec,
 )
 from vllm_gr.constraints import readiness as constraint_readiness
-from vllm_gr.constraints.artifact import load_constraint_table_artifact
+from vllm_gr.constraints.artifact import (
+    load_constraint_table_artifact,
+    load_trie_artifact,
+)
 from vllm_gr.constraints.backend import (
     BackendState,
     Capabilities,
@@ -28,9 +31,9 @@ from vllm_gr.constraints.backend import (
     ConstraintBackendInfo,
 )
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.npu_tables import build_npu_stage_vocab, npu_trie_arrays
 from vllm_gr.constraints.readiness import ReadinessCase, readiness_cases
-from vllm_gr.constraints.sid4 import SID4Table, load_sid4_table
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
     ConstraintTable,
@@ -404,11 +407,11 @@ def _load_platform_backend(
 
     platform = get_current_gr_platform()
     max_top_k = _max_top_k(config)
-    table: ConstraintTable | SID4Table
-    if config.format == SID4_TABLE_FORMAT:
+    table: ConstraintTable | TrieLayout
+    if config.format == TRIE_TABLE_FORMAT:
         if platform.backend_id != "ascend":
-            raise ValueError("SID4 requires native Ascend")
-        table = load_sid4_table(config, vocab_size)
+            raise ValueError("Trie layout requires native Ascend")
+        table = load_trie_artifact(config, vocab_size)
     else:
         table = _load_table(config, vocab_size=vocab_size)
     platform_backend = platform.create_constraint_backend(
@@ -471,8 +474,8 @@ def load_constraint_backend(
     )
     if config.path is None or config.artifact_digest is None or config.tokenizer_digest is None:
         raise ValueError("enabled constraint table configuration is incomplete")
-    if config.format == SID4_TABLE_FORMAT and backend_kind is not ConstraintBackendKind.PLATFORM:
-        raise ValueError("SID4 requires native Ascend")
+    if config.format == TRIE_TABLE_FORMAT and backend_kind is not ConstraintBackendKind.PLATFORM:
+        raise ValueError("Trie layout requires native Ascend")
     factory = _FACTORIES.get(backend_kind)
     if factory is None:
         raise RuntimeError(f"unsupported constraint table backend {backend_kind!r}")

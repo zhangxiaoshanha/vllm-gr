@@ -13,7 +13,7 @@ import torch
 from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import (
-    SID4_TABLE_FORMAT,
+    TRIE_TABLE_FORMAT,
     ConstraintBackendKind,
     runtime_constraint_table,
 )
@@ -66,9 +66,9 @@ def resolve_options(config, *, model=None):
     if options.get("stage_lm_head") and not (canonical or gr.beam_sid_stage_vocab):
         raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
     resolved = dict(options)
-    if table is not None and table.format == SID4_TABLE_FORMAT:
+    if table is not None and table.format == TRIE_TABLE_FORMAT:
         if options.get("stage_lm_head"):
-            raise ValueError("SID4 requires the full LM head")
+            raise ValueError("Trie layout requires the full LM head")
         resolved["stage_lm_head"] = False
     elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head and options.get("stage_lm_head", True)
@@ -222,12 +222,6 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         self.validate_constraint_backend(
             device=device, dtype=dtype, max_rows=max_rows, max_top_k=max_top_k
         )
-        if table.metadata.format == SID4_TABLE_FORMAT:
-            from .sid4 import AscendSID4Backend
-
-            return AscendSID4Backend(
-                table, device=device, dtype=dtype, max_rows=max_rows, max_top_k=max_top_k
-            )
         return AscendConstraintBackend(
             table,
             device=device,

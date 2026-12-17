@@ -57,10 +57,10 @@ def _reject_candidate_width_below_dynamic_schedule(
 def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
     """Fix constrained SID length to table depth; otherwise bound it by capacity."""
     table = runtime_constraint_table(gr_config)
-    if table is not None and table.enabled and max_tokens != table.depth:
+    if table is not None and table.enabled and max_tokens != gr_config.constraint_depth:
         raise ValueError(
             f"effective generation length {max_tokens} must equal {table.format} depth "
-            f"({table.depth})"
+            f"({gr_config.constraint_depth})"
         )
     if max_tokens > gr_config.beam_max_decode_steps:
         raise ValueError(
