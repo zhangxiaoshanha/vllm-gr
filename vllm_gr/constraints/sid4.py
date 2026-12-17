@@ -86,11 +86,14 @@ def load_sid4_table(config: ConstraintTableSpec, vocab_size: int) -> SID4Table:
     count, remainder = divmod(size, 5 * 4)
     if not count or remainder or size > MAX_CONSTRAINT_TABLE_BYTES:
         raise ValueError("invalid SID4 payload size")
-    if set(header) != {"__metadata__", "paths"} or header["paths"] != {
-        "dtype": "I32",
-        "shape": [count, 5],
-        "data_offsets": [0, size],
-    }:
+    tensor = header.get("paths")
+    if (
+        set(header) != {"__metadata__", "paths"}
+        or not isinstance(tensor, dict)
+        or tensor != {"dtype": "I32", "shape": [count, 5], "data_offsets": [0, size]}
+        # JSON booleans and floats can compare equal to integer dimensions.
+        or any(type(x) is not int for x in tensor["shape"] + tensor["data_offsets"])
+    ):
         raise ValueError("expected one int32 SID4 paths tensor with shape [N, 5]")
     paths = np.frombuffer(data, dtype="<i4", offset=offset).reshape(count, 5)
     if paths[:, 1:].min() < 0 or paths[:, 1:].max() >= vocab_size:

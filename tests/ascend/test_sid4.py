@@ -114,6 +114,27 @@ def test_sid4_rejects_noncanonical_rows(tmp_path: Path) -> None:
 
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
+def test_sid4_rejects_noninteger_tensor_header(tmp_path: Path) -> None:
+    import json
+
+    spec = _spec(tmp_path)
+    assert spec.path is not None
+    path = Path(spec.path)
+    data = path.read_bytes()
+    offset = 8 + int.from_bytes(data[:8], "little")
+    for field, index, value in (("shape", 1, 5.0), ("data_offsets", 0, False)):
+        header = json.loads(data[8:offset])
+        header["paths"][field][index] = value
+        encoded = json.dumps(header).encode()
+        malformed = len(encoded).to_bytes(8, "little") + encoded + data[offset:]
+        path.write_bytes(malformed)
+        digest = "sha256:" + hashlib.sha256(malformed).hexdigest()
+        with pytest.raises(ValueError, match="paths tensor"):
+            load_sid4_table(replace(spec, artifact_digest=digest), 16)
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
 def test_sid4_dead_prefix_zero_token_and_tied_cutoff(tmp_path: Path) -> None:
     table = load_sid4_table(_spec(tmp_path), 16)
     backend = AscendSID4Backend(

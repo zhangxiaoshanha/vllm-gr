@@ -97,6 +97,7 @@ def test_onerec_synthetic_sid4_eager(tmp_path: Path, monkeypatch: pytest.MonkeyP
         gr=gr,
     ) as llm:
         params = BeamSearchParams(beam_width=4, max_tokens=4, temperature=0.7, ignore_eos=True)
+        first = None
         for batch in (1, 4, 1):
             roots = [i % 2 for i in range(batch)]
             prompts = [
@@ -107,6 +108,15 @@ def test_onerec_synthetic_sid4_eager(tmp_path: Path, monkeypatch: pytest.MonkeyP
             for output, root in zip(result, roots, strict=True):
                 assert len(output.sequences) == 4
                 assert {tuple(seq.token_ids) for seq in output.sequences} == set(catalogs[root])
+                scores = [seq.cumulative_logprob for seq in output.sequences]
+                assert scores == sorted(scores, reverse=True)
+                # All paths fit in the beam, so no probability mass is pruned.
+                assert np.exp(scores).sum() == pytest.approx(1.0, abs=1e-5)
+            if batch == 1:
+                if first is None:
+                    first = result[0].sequences
+                else:
+                    assert result[0].sequences == first
             assert not llm.llm_engine.has_unfinished_requests()
 
 
