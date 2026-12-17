@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -424,15 +425,17 @@ class _LeaseTestBackend:
         self.closed = True
 
 
-def _lease_test_frames(v: Any, ids: tuple[str, str], generation: int) -> list[Any]:
+def _lease_test_frames(
+    v: Any, ids: tuple[str, str], generation: int, *, depth: int = 3
+) -> list[Any]:
     params = v.BeamBatchParams(
         beam_width=4,
-        max_tokens=3,
+        max_tokens=depth,
         temperature=0.0,
         stop_token_ids=(),
         ignore_stop_tokens=True,
-        dynamic_beam_widths=(2, 4, 3),
-        per_parent_beam_widths=(2, 3, 2),
+        dynamic_beam_widths=(2, 4, 3) if depth == 3 else None,
+        per_parent_beam_widths=(2, 3, 2) if depth == 3 else None,
     )
     options = v.BeamOutputOptions(3, False, True, True)
     prompts = ([1, 2, 3], [3, 4])
@@ -443,7 +446,7 @@ def _lease_test_frames(v: Any, ids: tuple[str, str], generation: int) -> list[An
             request_id=rid,
             prompt_token_ids=np.array(prompt, dtype=np.int64),
             mm_features=None,
-            sampling_params=v.SamplingParams(max_tokens=3, ignore_eos=True),
+            sampling_params=v.SamplingParams(max_tokens=depth, ignore_eos=True),
             pooling_params=None,
             arrival_time=0.0,
             lora_request=None,
@@ -452,12 +455,12 @@ def _lease_test_frames(v: Any, ids: tuple[str, str], generation: int) -> list[An
         )
         items.append(v.BeamBatchItem(i, request, i))
         native_requests.append(
-            v.Request(rid, prompt, v.SamplingParams(max_tokens=3, ignore_eos=True), None)
+            v.Request(rid, prompt, v.SamplingParams(max_tokens=depth, ignore_eos=True), None)
         )
     batch = v.BeamBatchRequest(v.BEAM_BATCH_PROTOCOL_VERSION, ids[0], tuple(items), params, options)
     capacity = v.GRExecutionCapacity(4)
     frames = []
-    for index in range(3):
+    for index in range(depth):
         frame = v.SchedulerOutput.make_empty()
         if index == 0:
             frame.scheduled_new_reqs = [
@@ -481,7 +484,7 @@ def _lease_test_frames(v: Any, ids: tuple[str, str], generation: int) -> list[An
             stage_index=index,
             kind=v.GRStageKind.PREFILL if index == 0 else v.GRStageKind.DECODE,
             decode_step=None if index == 0 else index - 1,
-            is_last_stage=index == 2,
+            is_last_stage=index == depth - 1,
             input_device_state=None if index == 0 else v.GRDeviceStateRef(ids[0], index - 1),
             output_device_state=v.GRDeviceStateRef(ids[0], index),
             beam_params=params,
@@ -496,6 +499,117 @@ def _lease_test_frames(v: Any, ids: tuple[str, str], generation: int) -> list[An
         frame.gr_stage_metadata = {ids[0]: metadata}
         frames.append(frame)
     return frames
+
+
+def test_sid4_native_eager_dispatch(
+    native: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run four native stages with deterministic logits and two disjoint roots."""
+    import hashlib
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        SID4_TABLE_FORMAT,
+        ConstraintBackendKind,
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.constraints.sid4 import build_sid4_artifact
+    from vllm_gr.v1.engine.beam_admission import validate_gr_generation_budget
+
+    digest = "sha256:" + "b" * 64
+    paths = [
+        [(1, 3, 4, 5 + i), (1, 3, 4, 7 + i), (1, 3, 6, 8 + i), (2, 3, 4, 9 + i)] for i in range(2)
+    ]
+    data = build_sid4_artifact(paths, vocab_size=16, tokenizer_digest=digest)
+    path = tmp_path / "sid4.safetensors"
+    path.write_bytes(data)
+    spec = ConstraintTableSpec(
+        path=str(path),
+        format=SID4_TABLE_FORMAT,
+        backend=ConstraintBackendKind.PLATFORM,
+        max_top_k=4,
+        artifact_digest="sha256:" + hashlib.sha256(data).hexdigest(),
+        tokenizer_digest=digest,
+    )
+    gr = GRConfig(
+        beam_max_decode_steps=4,
+        constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
+        deployment=DeploymentOptions(
+            beam_width=(4,) * 4, candidate_width=(4,) * 4, beam_batch_sizes=(2,)
+        ),
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 16, dtype=torch.float16, enforce_eager=False
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
+    )
+    gr.write_to_vllm_config(config)
+    with pytest.raises(ValueError, match="enforce_eager"):
+        native.resolve_options(config)
+    config.model_config.enforce_eager = True
+    assert native.resolve_options(config) == {"stage_lm_head": False}
+    validate_gr_generation_budget(gr, 4)
+    for steps in (3, 5):
+        with pytest.raises(ValueError, match="depth"):
+            validate_gr_generation_budget(gr, steps)
+    platform = native.AscendGRPlatform()
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda: platform)
+    monkeypatch.setattr(platform, "validate_constraint_backend", lambda **kw: None)
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    runner.model = torch.nn.Identity()
+    runner._initialize_gr()
+    runner._weights_valid = True
+    runner._gr_ready = True
+    runner.synchronize = lambda: None
+    runner.kv_cache = SimpleNamespace(
+        caches={"layer": torch.zeros((2, 10, 128, 1, 128), dtype=torch.float16)},
+        block_size=128,
+        num_blocks=10,
+        apply_scheduler_updates=lambda _: None,
+    )
+    runner._mask = lambda: None
+
+    def forward(
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        logits_indices: tuple[int, ...],
+        metadata: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        assert kwargs["logits_projection"] is None
+        return torch.zeros(len(logits_indices), 16)
+
+    runner._forward = forward
+    runner.beam_execution._copy_terminal = lambda packed: (
+        packed.clone(),
+        SimpleNamespace(synchronize=lambda: None),
+    )
+    try:
+        for generation in (1, 2):
+            frames = _lease_test_frames(native, ("sid4", "second"), generation, depth=4)
+            for frame in frames:
+                assert runner.execute_model(frame) is None
+                out = runner.sample_tokens(None)
+            receipt = out.get_output().gr_worker_results["sid4"]
+            assert receipt.finished and receipt.resources_released
+            for root, item in enumerate(receipt.terminal_result.output.items):
+                assert [seq.token_ids for seq in item.sequences] == [
+                    paths[root][i] for i in (3, 2, 0)
+                ]
+                assert [seq.cumulative_logprob for seq in item.sequences] == pytest.approx(
+                    np.log([0.5, 0.25, 0.125])
+                )
+                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 0)
+            runner.beam_execution.assert_drained()
+    finally:
+        runner.beam_execution.close()
+        runner.constraint_backend.close()
 
 
 def _lease_test_retirement(v: Any, session_id: str, generation: int, retire_id: int) -> Any:

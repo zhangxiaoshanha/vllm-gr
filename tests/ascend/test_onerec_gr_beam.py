@@ -21,6 +21,96 @@ def test_onerec_gr_beam_eager(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.l3  # type: ignore[misc]
+def test_onerec_synthetic_sid4_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use real model logits with synthetic fourth tokens to test routing only."""
+    import hashlib
+
+    model = os.environ.get("ONEREC_MODEL")
+    if not model or not Path(model).is_dir():
+        pytest.skip("Set ONEREC_MODEL to a local OneRec-1.7B checkpoint")
+    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_ascend")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    pytest.importorskip("torch_npu")
+    import torch
+
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    from transformers import AutoConfig, AutoTokenizer
+
+    from vllm_gr import GRLLM
+    from vllm_gr.config.models import SID4_TABLE_FORMAT
+    from vllm_gr.constraints.sid4 import build_sid4_artifact
+    from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+    from vllm_gr.sampling_params import BeamSearchParams
+
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    digest = compute_tokenizer_digest(tokenizer)
+    vocab = tokenizer.get_vocab()
+
+    def sid(a: int, c: int, fourth: int) -> tuple[int, ...]:
+        # OneRec has three families. Reuse A IDs for synthetic fourth tokens.
+        return (
+            vocab[f"<s_a_{a}>"],
+            vocab["<s_b_3>"],
+            vocab[f"<s_c_{c}>"],
+            vocab[f"<s_a_{fourth}>"],
+        )
+
+    catalogs = [
+        [sid(1, 4, 5 + i), sid(1, 4, 7 + i), sid(1, 6, 8 + i), sid(2, 4, 9 + i)] for i in range(2)
+    ]
+    data = build_sid4_artifact(
+        catalogs, vocab_size=AutoConfig.from_pretrained(model).vocab_size, tokenizer_digest=digest
+    )
+    path = tmp_path / "sid4.safetensors"
+    path.write_bytes(data)
+    gr = {
+        "constraint_mode": "table",
+        "constraint_table": {
+            "path": str(path),
+            "format": SID4_TABLE_FORMAT,
+            "backend": "auto",
+            "max_top_k": 4,
+            "digests": {
+                "artifact": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "tokenizer": digest,
+            },
+        },
+        "beam_width": [4] * 4,
+        "candidate_width": [4] * 4,
+        "max_decode_steps": 4,
+        "beam_batch_sizes": [1, 4],
+        "worker_decision": True,
+        "beam_graph_enabled": False,
+        "prefill_graph_enabled": False,
+    }
+    with GRLLM(
+        model=model,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=512,
+        max_num_seqs=4,
+        max_num_batched_tokens=1024,
+        gpu_memory_utilization=0.5,
+        block_size=128,
+        enable_chunked_prefill=False,
+        gr=gr,
+    ) as llm:
+        params = BeamSearchParams(beam_width=4, max_tokens=4, temperature=0.7, ignore_eos=True)
+        for batch in (1, 4, 1):
+            roots = [i % 2 for i in range(batch)]
+            prompts = [
+                {"prompt_token_ids": [123, 42, 72 + i, vocab["<|sid_begin|>"]]}
+                for i in range(batch)
+            ]
+            result = llm.beam_search(prompts, params, trie_ids=roots, output_mode="compact")
+            for output, root in zip(result, roots, strict=True):
+                assert len(output.sequences) == 4
+                assert {tuple(seq.token_ids) for seq in output.sequences} == set(catalogs[root])
+            assert not llm.llm_engine.has_unfinished_requests()
+
+
+@pytest.mark.l3  # type: ignore[misc]
 def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
