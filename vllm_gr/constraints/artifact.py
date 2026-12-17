@@ -108,7 +108,7 @@ def _reject_duplicate_header_keys(pairs: list[tuple[str, object]]) -> dict[str, 
     return result
 
 
-def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
+def _parse_safetensors_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
     if len(data) < 8:
         raise ValueError("constraint table artifact is too short for a safetensors header")
     header_size = int.from_bytes(data[:8], "little", signed=False)
@@ -132,6 +132,11 @@ def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object
         not isinstance(key, str) or not isinstance(value, str) for key, value in metadata.items()
     ):
         raise ValueError("constraint table artifact must contain string safetensors metadata")
+    return cast(dict[str, str], metadata), header, 8 + header_size
+
+
+def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
+    metadata, header, payload_offset = _parse_safetensors_header(data)
     expected_keys = _ARTIFACT_METADATA_KEYS
     if metadata.get("format") == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         expected_keys = expected_keys | {"trie_count"}
@@ -141,7 +146,7 @@ def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object
         raise ValueError(
             f"constraint table artifact metadata mismatch: missing={missing}, unknown={unknown}"
         )
-    return cast(dict[str, str], metadata), header, 8 + header_size
+    return metadata, header, payload_offset
 
 
 def _load_immutable_tensors(

@@ -125,7 +125,7 @@ class ConstraintMetadata:
 
     prefix_token_ids: torch.Tensor  # int32 [rows, 3]
     temperatures: torch.Tensor  # float32 [1] or [rows]
-    current_step: int  # 0 / 1 / 2
+    current_step: int  # zero-based, up to 3 for the native SID4 selector
     top_k: int
     trie_ids: torch.Tensor | None = None  # int32 [rows], validated at admission
 
@@ -220,6 +220,7 @@ def validate_select_inputs(
     info: ConstraintBackendInfo,
     *,
     expected_logits_vocab_size: int | None = None,
+    max_step: int = 2,
 ) -> None:
     """Validate the common ABI and explicit root ID ranges.
 
@@ -292,8 +293,9 @@ def validate_select_inputs(
     current_step = metadata.current_step
     if isinstance(current_step, bool) or not isinstance(current_step, int):
         raise ValueError(f"current_step must be an integer, got {current_step!r}")
-    if current_step not in (0, 1, 2):
-        raise ValueError(f"current_step must be 0, 1, or 2, got {current_step}")
+    if not 0 <= current_step <= max_step:
+        expected = "0, 1, or 2" if max_step == 2 else f"in [0, {max_step}]"
+        raise ValueError(f"current_step must be {expected}, got {current_step}")
 
     top_k = metadata.top_k
     if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= info.max_top_k:

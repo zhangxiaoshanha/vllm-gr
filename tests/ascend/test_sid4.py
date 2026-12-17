@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Compare the four-stage Ascend selector to a full-prefix host reference."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.ascend.sid_reference import SIDReference
+from vllm_gr.config import GRConfig
+from vllm_gr.config.models import SID4_TABLE_FORMAT, ConstraintBackendKind, ConstraintTableSpec
+from vllm_gr.config.parser import gr_config_from_mapping
+from vllm_gr.constraints.backend import ConstraintMetadata, HostRoots, SelectionRequest
+from vllm_gr.constraints.sid4 import build_sid4_artifact, load_sid4_table
+from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+from vllm_gr.platforms.npu.sid4 import AscendSID4Backend
+
+_DIGEST = "sha256:" + "b" * 64
+_CATALOGS = [
+    [(1, 3, 4, 0), (1, 3, 4, 7), (1, 3, 4, 8), (1, 3, 6, 9), (2, 3, 4, 10)],
+    [(1, 3, 4, 11), (1, 3, 4, 12), (1, 3, 6, 8), (2, 3, 4, 7)],
+]
+
+
+def _spec(tmp_path: Path) -> ConstraintTableSpec:
+    data = build_sid4_artifact(_CATALOGS, vocab_size=16, tokenizer_digest=_DIGEST)
+    path = tmp_path / "four.safetensors"
+    path.write_bytes(data)
+    return ConstraintTableSpec(
+        path=str(path),
+        enabled=True,
+        format=SID4_TABLE_FORMAT,
+        max_top_k=4,
+        backend=ConstraintBackendKind.PLATFORM,
+        tokenizer_digest=_DIGEST,
+        artifact_digest="sha256:" + hashlib.sha256(data).hexdigest(),
+    )
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_sid4_config_and_artifact_guards(tmp_path: Path) -> None:
+    spec = _spec(tmp_path)
+    doc = {
+        "gr": {
+            "constraint_mode": "table",
+            "constraint_table": {
+                "format": spec.format,
+                "path": spec.path,
+                "backend": "platform",
+                "max_top_k": 4,
+                "digests": {"artifact": spec.artifact_digest, "tokenizer": _DIGEST},
+            },
+            "beam_width": [4] * 4,
+            "candidate_width": [4] * 4,
+            "max_decode_steps": 4,
+        }
+    }
+    gr = gr_config_from_mapping(doc)
+    config = SimpleNamespace(additional_config={})
+    gr.write_to_vllm_config(config)
+    assert GRConfig.from_vllm_config(config).constraint_config.table == spec
+    with pytest.raises(ValueError, match="four fixed"):
+        gr_config_from_mapping(
+            {"gr": {**doc["gr"], "beam_width": [4] * 3, "candidate_width": [4] * 3}}
+        )
+    with pytest.raises(ValueError, match="native Ascend"):
+        replace(spec, backend=ConstraintBackendKind.CUDA)
+    with pytest.raises(ValueError, match="digest"):
+        load_sid4_table(replace(spec, artifact_digest=_DIGEST), 16)
+    with pytest.raises(ValueError, match="tokenizer"):
+        load_sid4_table(replace(spec, tokenizer_digest="sha256:" + "c" * 64), 16)
+    with pytest.raises(ValueError, match="vocabulary"):
+        load_sid4_table(spec, 15)
+    for path in [(1, 2, 3), (1, 2, 3, 4, 5), (1, 2, 3, 16), (1, 2, 3, -1)]:
+        with pytest.raises(ValueError, match="four"):
+            build_sid4_artifact([[path]], vocab_size=16, tokenizer_digest=_DIGEST)
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_sid4_dead_prefix_zero_token_and_tied_cutoff(tmp_path: Path) -> None:
+    table = load_sid4_table(_spec(tmp_path), 16)
+    backend = AscendSID4Backend(
+        table, device=torch.device("cpu"), dtype=torch.float32, max_rows=4, max_top_k=4
+    )
+    prefixes = torch.tensor([[1, 3, 4], [1, 3, 4], [7, 3, 4], [1, 3, 5]], dtype=torch.int32)
+    temps = torch.tensor([0.0, 2.0, 1.0, 0.5])
+    logits = torch.zeros(4, 16)
+    logits[:, 15] = 100.0
+    logits[1, 12] = 2.0
+    roots = (0, 1, 0, 1)
+    result = backend.select_request(
+        logits, SelectionRequest(prefixes, temps, 3, 2, HostRoots(roots))
+    )
+    assert result.token_ids.tolist() == [[0, 7], [12, 11], [0, 0], [0, 0]]
+    assert result.valid_mask.tolist() == [[True, True]] * 2 + [[False, False]] * 2
+    torch.testing.assert_close(result.logprobs[0], torch.zeros(3).log_softmax(0)[:2])
+    torch.testing.assert_close(result.logprobs[1], torch.tensor([1.0, 0.0]).log_softmax(0))
+    assert torch.isneginf(result.logprobs[2:]).all()
+    meta = ConstraintMetadata(prefixes, temps, 3, 2, torch.tensor(roots, dtype=torch.int32))
+    torch.testing.assert_close(backend.select(logits, meta).logprobs, result.logprobs)
+    with pytest.raises(ValueError, match="trie_id"):
+        backend.select_for_rows(logits, meta, (0, 1, 2, 0))
+    with pytest.raises(ValueError, match="current_step"):
+        backend.select(logits, replace(meta, current_step=4))
+    backend.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        backend.select(logits, meta)
+
+
+@pytest.mark.parametrize("batch", [1, 4])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "target",
+    [
+        pytest.param("cpu", marks=[pytest.mark.l1, pytest.mark.cpu_test]),
+        pytest.param("npu:0", marks=[pytest.mark.l2, pytest.mark.npu_test]),
+    ],
+)
+def test_sid4_candidates_and_survivors(tmp_path: Path, batch: int, target: str) -> None:
+    if target != "cpu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("No usable Ascend NPU")
+    device = torch.device(target)
+    table = load_sid4_table(_spec(tmp_path), 16)
+    backend = AscendSID4Backend(
+        table, device=device, dtype=torch.float16, max_rows=batch * 4, max_top_k=4
+    )
+    workspace = None
+    if device.type == "npu":
+        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+
+        workspace = BeamAdvanceWorkspace(batch, 4, 4, 4, device)
+    reference = SIDReference(_CATALOGS, depth=4, vocab_size=16)
+    state: BeamState | None = None
+    oracle: BeamState | None = None
+    generator = torch.Generator().manual_seed(619)
+    for step in range(4):
+        width = 1 if step == 0 else 4
+        rows = batch * width
+        roots = tuple(b % 2 for b in range(batch) for _ in range(width))
+        prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=device)
+        if state is not None:
+            prefixes[:, :step].copy_(state.sequences.reshape(rows, step))
+        logits = torch.randn((rows, 16), generator=generator).half()
+        temps = torch.tensor([0.0, 0.5, 1.0, 2.0] * rows)[:rows]
+        meta = ConstraintMetadata(prefixes, temps.to(device), step, 4)
+        actual = backend.select_for_rows(logits.to(device), meta, roots)
+        host_prefixes: list[tuple[int, ...]] = (
+            [()] * rows
+            if oracle is None
+            else [tuple(row) for row in oracle.sequences.reshape(rows, step).tolist()]
+        )
+        expected = reference.select(logits, temps, roots, host_prefixes, 4)
+        torch.testing.assert_close(actual.valid_mask.cpu(), expected.valid_mask)
+        torch.testing.assert_close(actual.token_ids.cpu(), expected.token_ids)
+        torch.testing.assert_close(actual.logprobs.cpu(), expected.logprobs, atol=1e-5, rtol=1e-5)
+        state, parents = advance_beams(
+            state,
+            actual.token_ids,
+            actual.logprobs,
+            actual.valid_mask,
+            batch_size=batch,
+            output_width=4,
+            workspace=workspace,
+        )
+        oracle, expected_parents = advance_beams(
+            oracle,
+            expected.token_ids,
+            expected.logprobs,
+            expected.valid_mask,
+            batch_size=batch,
+            output_width=4,
+        )
+        torch.testing.assert_close(parents.cpu(), expected_parents)
+        torch.testing.assert_close(state.sequences.cpu(), oracle.sequences)
+        torch.testing.assert_close(state.scores.cpu(), oracle.scores, atol=1e-5, rtol=1e-5)
+    backend.close()

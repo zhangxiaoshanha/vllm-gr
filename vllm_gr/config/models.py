@@ -13,6 +13,7 @@ from vllm_gr.config.schema import ConfigFieldSpec
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
 MULTI_TRIE_CONSTRAINT_TABLE_FORMAT = "constraint_table_v2"
+SID4_TABLE_FORMAT = "constraint_table_sid4_v1"
 CONSTRAINT_TABLE_MAX_DECODE_STEPS = 3
 # Global Beam width ceiling.  This constant also gates the raw Beam operators,
 # so it is raised only together with the kernels that make W > 256 correct:
@@ -304,10 +305,19 @@ class ConstraintTableSpec:
     )
     """Enable constraint-table filtering for generation."""
 
+    @property
+    def depth(self) -> int:
+        return 4 if self.format == SID4_TABLE_FORMAT else CONSTRAINT_TABLE_MAX_DECODE_STEPS
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
+        if self.format == SID4_TABLE_FORMAT and self.backend not in (
+            ConstraintBackendKind.AUTO,
+            ConstraintBackendKind.PLATFORM,
+        ):
+            raise ValueError("SID4 requires the native Ascend platform backend")
         if self.enabled:
             missing = [
                 name
@@ -571,6 +581,10 @@ class GRConfig:
 
     def _resolve_beam_widths(self) -> None:
         widths = self.deployment.beam_width
+        table = runtime_constraint_table(self)
+        if table is not None and table.format == SID4_TABLE_FORMAT:
+            if self.beam_max_decode_steps != 4 or widths is None or len(widths) != 4:
+                raise ValueError("SID4 requires four fixed Beam steps and gr.max_decode_steps=4")
         if widths is None:
             result_width = self.deployment.result_width
             if (
@@ -586,11 +600,7 @@ class GRConfig:
             raise ValueError(
                 "gr.max_decode_steps must be at least the number of entries in gr.beam_width"
             )
-        if (
-            self.constraint is not None
-            and self.constraint.mode is ConstraintMode.TABLE
-            and len(widths) != CONSTRAINT_TABLE_MAX_DECODE_STEPS
-        ):
+        if table is not None and len(widths) != table.depth:
             raise ValueError("constraint tables require exactly three Beam steps")
         max_width = max(widths)
         # Matching dynamic schedules select candidates per step; a scalar K
