@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 import torch.nn.functional as F
 
-from vllm_gr.config.models import SID4_TABLE_FORMAT, runtime_constraint_table
+from vllm_gr.config.models import TRIE_TABLE_FORMAT, runtime_constraint_table
 
 from ..beam_state import BeamState, PackedSuffixKV
 from .xllm import require_ops
@@ -53,7 +53,7 @@ def supports_xllm_beam(
     ):
         return False
     table = runtime_constraint_table(gr)
-    if table is not None and table.format == SID4_TABLE_FORMAT:
+    if table is not None and table.format == TRIE_TABLE_FORMAT:
         return False
     if is_last:
         # K == W == R, so the final selector's merge buffer fits. No KV copy.

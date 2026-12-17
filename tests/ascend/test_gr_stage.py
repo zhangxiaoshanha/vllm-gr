@@ -501,44 +501,46 @@ def _lease_test_frames(
     return frames
 
 
-def test_sid4_native_eager_dispatch(
-    native: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
+def test_trie_native_eager_dispatch(
+    native: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
 ) -> None:
-    """Run four native stages with deterministic logits and two disjoint roots."""
+    """Run native stages with deterministic logits and two disjoint roots."""
     import hashlib
 
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
-        SID4_TABLE_FORMAT,
+        TRIE_TABLE_FORMAT,
         ConstraintBackendKind,
         ConstraintConfig,
         ConstraintMode,
         ConstraintTableSpec,
         DeploymentOptions,
     )
-    from vllm_gr.constraints.sid4 import build_sid4_artifact
+    from vllm_gr.constraints.artifact import build_trie_artifact
     from vllm_gr.v1.engine.beam_admission import validate_gr_generation_budget
 
     digest = "sha256:" + "b" * 64
-    paths = [
+    paths: list[list[tuple[int, ...]]] = [
         [(1, 3, 4, 5 + i), (1, 3, 4, 7 + i), (1, 3, 6, 8 + i), (2, 3, 4, 9 + i)] for i in range(2)
     ]
-    data = build_sid4_artifact(paths, vocab_size=16, tokenizer_digest=digest)
-    path = tmp_path / "sid4.safetensors"
+    paths = [[(*path, *([3] * (depth - 4))) for path in catalog] for catalog in paths]
+    data = build_trie_artifact(paths, vocab_size=16, tokenizer_digest=digest)
+    path = tmp_path / "trie.safetensors"
     path.write_bytes(data)
     spec = ConstraintTableSpec(
         path=str(path),
-        format=SID4_TABLE_FORMAT,
+        format=TRIE_TABLE_FORMAT,
         backend=ConstraintBackendKind.PLATFORM,
         max_top_k=4,
         artifact_digest="sha256:" + hashlib.sha256(data).hexdigest(),
         tokenizer_digest=digest,
     )
     gr = GRConfig(
-        beam_max_decode_steps=4,
+        beam_max_decode_steps=depth,
         constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
         deployment=DeploymentOptions(
-            beam_width=(4,) * 4, candidate_width=(4,) * 4, beam_batch_sizes=(2,)
+            beam_width=(4,) * depth, candidate_width=(4,) * depth, beam_batch_sizes=(2,)
         ),
     )
     config = SimpleNamespace(
@@ -553,8 +555,8 @@ def test_sid4_native_eager_dispatch(
         native.resolve_options(config)
     config.model_config.enforce_eager = True
     assert native.resolve_options(config) == {"stage_lm_head": False}
-    validate_gr_generation_budget(gr, 4)
-    for steps in (3, 5):
+    validate_gr_generation_budget(gr, depth)
+    for steps in (depth - 1, depth + 1):
         with pytest.raises(ValueError, match="depth"):
             validate_gr_generation_budget(gr, steps)
     platform = native.AscendGRPlatform()
@@ -589,7 +591,7 @@ def test_sid4_native_eager_dispatch(
             step = metadata.decode_step
             for offset, cache in enumerate(metadata.suffix_caches["layer"]):
                 history = cache[:, :, 0, :, 0]
-                assert history.shape == (2, 4, 3)
+                assert history.shape == (2, 4, depth - 1)
                 if step:
                     beams = runner.beam_execution.beams
                     valid = beams.valid_mask
@@ -605,11 +607,11 @@ def test_sid4_native_eager_dispatch(
     )
     try:
         for generation in (1, 2):
-            frames = _lease_test_frames(native, ("sid4", "second"), generation, depth=4)
+            frames = _lease_test_frames(native, ("trie", "second"), generation, depth=depth)
             for frame in frames:
                 assert runner.execute_model(frame) is None
                 out = runner.sample_tokens(None)
-            receipt = out.get_output().gr_worker_results["sid4"]
+            receipt = out.get_output().gr_worker_results["trie"]
             assert receipt.finished and receipt.resources_released
             for root, item in enumerate(receipt.terminal_result.output.items):
                 assert [seq.token_ids for seq in item.sequences] == [
@@ -618,7 +620,7 @@ def test_sid4_native_eager_dispatch(
                 assert [seq.cumulative_logprob for seq in item.sequences] == pytest.approx(
                     np.log([0.5, 0.25, 0.125])
                 )
-                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 0)
+                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 0) + (0,) * (depth - 4)
             runner.beam_execution.assert_drained()
     finally:
         runner.beam_execution.close()

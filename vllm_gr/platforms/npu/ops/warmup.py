@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.config.models import SID4_TABLE_FORMAT
+from vllm_gr.config.models import TRIE_TABLE_FORMAT
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
@@ -81,7 +81,8 @@ def _profile_constraint_selection(runner, backend) -> None:
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
     model = runner.vllm_config.model_config
     rows = backend.info.max_rows
-    prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+    depth = backend.info.table_metadata.depth
+    prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
     # Online Trie replacement can widen the projection or restore the full
@@ -92,7 +93,7 @@ def _profile_constraint_selection(runner, backend) -> None:
         shapes.append((projection.vocab_size, projection.dtype))
     for vocab, dtype in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        for stage in range(4 if backend.info.table_metadata.format == SID4_TABLE_FORMAT else 1):
+        for stage in range(depth if backend.info.table_metadata.format == TRIE_TABLE_FORMAT else 1):
             metadata = ConstraintMetadata(prefixes, temperatures, stage, k)
             backend.select_for_rows(logits, metadata, (0,) * rows)
         del logits

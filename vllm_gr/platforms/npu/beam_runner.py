@@ -56,8 +56,12 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
     return batch, min(batch * gr.beam_max_width, budget)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
+def prepare_constraint_backend(
+    runner, backend, *, stage_lm_head: bool, expected_depth: int | None = None
+) -> None:
     """Prepare compact data and projection only for the selected plan."""
+    if expected_depth is not None and backend.info.table_metadata.depth != expected_depth:
+        raise ValueError("Trie depth must match the configured Beam schedule")
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -431,7 +435,9 @@ class AscendBeamExecution:
         temperatures = self._temperatures
         if self._active_backend is not None:
             prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
+                (view.num_execution_rows, self.gr_config.constraint_depth),
+                dtype=torch.int32,
+                device=logits.device,
             )
             if self.beams is not None:
                 prefixes[:, : metadata.stage_index].copy_(
