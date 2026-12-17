@@ -78,6 +78,12 @@ def test_trie_config_and_artifact_guards(tmp_path: Path) -> None:
     config = SimpleNamespace(additional_config={})
     gr.write_to_vllm_config(config)
     assert GRConfig.from_vllm_config(config).constraint_config.table == spec
+    assert gr.constraint_depth == 4
+    assert replace(gr, beam_max_decode_steps=6).constraint_depth == 4
+    with pytest.raises(ValueError, match="depth"):
+        build_trie_artifact(
+            [[(1, 2, 3, 4), (1, 2, 3, 4, 5)]], vocab_size=16, tokenizer_digest=_DIGEST
+        )
     with pytest.raises(ValueError, match="fixed Beam"):
         gr_config_from_mapping(
             {"gr": {**doc["gr"], "beam_width": [4] * 2, "candidate_width": [4] * 2}}
@@ -164,6 +170,8 @@ def test_trie_dead_prefix_zero_token_and_tied_cutoff(tmp_path: Path) -> None:
     result = backend.select_request(
         logits, SelectionRequest(prefixes, temps, 3, 2, HostRoots(roots))
     )
+    assert backend.info.capabilities.host_routing
+    assert not backend.info.capabilities.fixed_output
     assert result.token_ids.tolist() == [[0, 7], [12, 11], [0, 0], [0, 0]]
     assert result.valid_mask.tolist() == [[True, True]] * 2 + [[False, False]] * 2
     torch.testing.assert_close(result.logprobs[0], torch.zeros(3).log_softmax(0)[:2])

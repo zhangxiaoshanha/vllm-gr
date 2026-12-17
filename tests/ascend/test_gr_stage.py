@@ -606,6 +606,15 @@ def test_trie_native_eager_dispatch(
         SimpleNamespace(synchronize=lambda: None),
     )
     try:
+        wrong = tmp_path / "wrong-depth.safetensors"
+        wrong.write_bytes(
+            build_trie_artifact([[(1, 2, 3)], [(3, 2, 1)]], vocab_size=16, tokenizer_digest=digest)
+        )
+        active = runner.constraint_backend.current
+        with pytest.raises(ValueError, match="depth"):
+            runner.constraint_backend.reload(str(wrong), "different-depth")
+        assert runner.constraint_backend.current is active
+
         for generation in (1, 2):
             frames = _lease_test_frames(native, ("trie", "second"), generation, depth=depth)
             for frame in frames:
