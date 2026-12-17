@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.ascend.sid_reference import SIDReference
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
@@ -126,12 +127,6 @@ def _table() -> Any:
             compile_relations_json([[str(token) for token in triple] for triple in root])
             for root in _ROOTS
         ]
-    )
-
-
-def _allowed_ids(root: int, prefix: list[int], step: int) -> list[int]:
-    return sorted(
-        {triple[step] for triple in _ROOTS[root] if triple[:step] == tuple(prefix[:step])}
     )
 
 
@@ -346,16 +341,14 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
         torch.testing.assert_close(output.token_ids, checked.token_ids)
         torch.testing.assert_close(output.logprobs, checked.logprobs)
         torch.testing.assert_close(output.valid_mask, checked.valid_mask)
-        for row, root in enumerate(roots):
-            ids = _allowed_ids(root, prefixes[row].tolist(), step)
-            assert output.valid_mask[row].sum().item() == len(ids)
-            if not ids:
-                continue
-            temp = float(temperatures[0 if broadcast_temperature else row]) or 1.0
-            scores = (full[row, ids].float() / temp).log_softmax(dim=-1)
-            order = torch.argsort(scores, descending=True, stable=True)
-            assert output.token_ids[row, : len(ids)].tolist() == [ids[i] for i in order]
-            torch.testing.assert_close(output.logprobs[row, : len(ids)], scores[order])
+        reference = SIDReference(_ROOTS, depth=3, vocab_size=512)
+        expected = reference.select(
+            full, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], 4
+        )
+        mask = expected.valid_mask
+        torch.testing.assert_close(output.valid_mask, mask)
+        torch.testing.assert_close(output.token_ids[mask], expected.token_ids[mask])
+        torch.testing.assert_close(output.logprobs[mask], expected.logprobs[mask])
     finally:
         backend.close()
     assert backend.state is BackendState.CLOSED
