@@ -33,6 +33,7 @@ from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
 from .candidates import (
     StageProjection,
+    TrieStageVocabulary,
     build_sid_stage_vocab,
     select_sid_stage_candidates,
     select_unconstrained_candidates,
@@ -397,7 +398,12 @@ class AscendBeamExecution:
             and not use_xllm
             and self._suffix_scratch is None
         ):
-            self._suffix_scratch = self.suffix.new_scratch()
+            compact_trie = (
+                self.stage_lm_head
+                and self._active_backend is not None
+                and isinstance(self._active_backend.stage_vocab, TrieStageVocabulary)
+            )
+            self._suffix_scratch = self.suffix.new_scratch(separate_kv=compact_trie)
         rows = tuple(
             states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)

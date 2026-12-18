@@ -189,9 +189,9 @@ class PackedSuffixKV:
     def reset(self) -> None:
         self.storage.zero_()
 
-    def new_scratch(self) -> torch.Tensor:
+    def new_scratch(self, *, separate_kv: bool = False) -> torch.Tensor:
         """Allocate one compact stage-owned bank before same-width selection."""
-        return torch.empty_like(self.storage)
+        return torch.empty_like(self.storage[:1] if separate_kv else self.storage)
 
     @torch.inference_mode()
     def reorder_to(
@@ -208,7 +208,15 @@ class PackedSuffixKV:
         if target is self:
             if scratch is None:
                 raise ValueError("Same-width suffix reorder requires separate scratch")
-            torch.index_select(source, 2, global_parents, out=scratch.flatten(2, 3))
-            self.storage.copy_(scratch)
+            if scratch.shape == self.storage[:1].shape:
+                # K and V occupy independent planes. Keep all layers in a single
+                # gather per plane and reuse the same buffer on the serving stream.
+                tmp = scratch.flatten(2, 3)
+                for plane in source.split(1, dim=0):
+                    torch.index_select(plane, 2, global_parents, out=tmp)
+                    plane.copy_(tmp)
+            else:
+                torch.index_select(source, 2, global_parents, out=scratch.flatten(2, 3))
+                self.storage.copy_(scratch)
         else:
             torch.index_select(source, 2, global_parents, out=target.storage.flatten(2, 3))

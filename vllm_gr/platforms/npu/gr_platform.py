@@ -66,9 +66,12 @@ def resolve_options(config, *, model=None):
     if options.get("stage_lm_head") and not (canonical or gr.beam_sid_stage_vocab):
         raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
     resolved = dict(options)
-    if table is not None and table.format == TRIE_TABLE_FORMAT:
-        if options.get("stage_lm_head"):
-            raise ValueError("Trie layout requires the full LM head")
+    if (
+        table is not None
+        and table.format == TRIE_TABLE_FORMAT
+        and not options.get("stage_lm_head", False)
+    ):
+        # Keep the default full-head path for the new format.
         resolved["stage_lm_head"] = False
     elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head and options.get("stage_lm_head", True)
