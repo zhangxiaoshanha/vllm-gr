@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 import itertools
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,27 @@ def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width):
 
     if not torch.npu.is_available() or torch.npu.get_device_name(0) != "Ascend910B4":
         pytest.skip("Requires a 910B4")
+    # Repeated graph captures in one Python process retain device memory
+    # across configurations. Keep both arms together, but isolate each pair.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; from pathlib import Path; "
+            "runpy.run_path(sys.argv[1])['_check_sid_pair']("
+            "Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))",
+            __file__,
+            str(tmp_path),
+            str(depth),
+            str(width),
+        ],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        check=True,
+        timeout=1200,
+    )
+
+
+def _check_sid_pair(tmp_path: Path, depth: int, width: int) -> None:
     from transformers import AutoTokenizer, AutoConfig
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
     from vllm_gr import GRLLM
@@ -33,6 +56,7 @@ def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width):
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
     from vllm_gr.sampling_params import BeamSearchParams
 
+    model = os.environ["ONEREC_MODEL"]
     tok = AutoTokenizer.from_pretrained(model, local_files_only=True)
     ids = tok.get_vocab()
     digest = compute_tokenizer_digest(tok)
