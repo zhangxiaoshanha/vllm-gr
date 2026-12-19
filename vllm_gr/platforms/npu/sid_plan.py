@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Layout policy for fixed-width FULL Decode. No device imports here."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Expansion:
+    planes: int
+    bands: tuple[tuple[int, int], ...]
+    tail: int
+
+
+def expansion(layers: int, steps: int) -> Expansion | None:
+    """Expand a packed suffix into its final view without a second bank.
+
+    One plane holds a layer's K or V across every batch, beam and head.
+    The source starts at plane P and has S-1 history items per plane.
+    A launch for [lo, hi) must end its writes before ANY unread source:
+      S*hi <= P + (S-1)*lo.
+    Save the last planes in the unused last slot of completed planes, then
+    restore them before this step's K/V append overwrites that slot.
+    """
+    if layers <= 0 or steps not in (2, 3):
+        return None
+    planes = 2 * layers
+    bands = []
+    lo = 0
+    while True:
+        hi = lo + (planes - lo) // steps
+        if hi == lo:
+            return None
+        bands.append((lo, hi))
+        lo = hi
+        tail = planes - lo
+        if tail * (steps - 1) <= lo and tail <= max(steps - 1, planes // 7):
+            return Expansion(planes, tuple(bands), tail)
+
+
+def supported_bank(shape: tuple[int, ...]) -> bool:
+    if len(shape) != 7:
+        return False
+    kv, layers, batch, width, heads, steps, dim = shape
+    return (
+        kv == 2
+        and layers > 0
+        and batch > 0
+        and width in (32, 128)
+        and heads > 0
+        and dim == 128
+        and steps in (2, 3)
+        and kv * layers * batch * width * heads * steps * dim < 2**31
+        and expansion(layers, steps) is not None
+    )
+
+
+def fixed_schedule(width: int, schedule, per_parent) -> bool:
+    return all(w == width for w in (schedule or ())) and all(w == width for w in (per_parent or ()))
+
+
+def compact_views(storage, layers, plan: Expansion):
+    """Key by one-based valid length. Final capacity uses the original bank."""
+    kv, count, batch, width, heads, steps, dim = storage.shape
+    unit = storage.numel() // steps
+    names = tuple(layers)
+    if len(names) != count or not storage.is_contiguous() or plan.planes != kv * count:
+        raise ValueError("Invalid packed suffix binding")
+    flat = storage.view(-1)
+    views = {}
+    for live in range(1, steps):
+        offset = unit if live == steps - 1 else 0
+        view = flat.narrow(0, offset, unit * live).view(kv, count, batch, width, heads, live, dim)
+        views[live] = {name: (view[0, i], view[1, i]) for i, name in enumerate(names)}
+    return views

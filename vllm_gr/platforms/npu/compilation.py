@@ -67,6 +67,7 @@ class AscendPassManager:
 
     def __init__(self):
         self.passes = []
+        self.sid_mlp = False
 
     def configure(self, config):
         from .runtime import is_a2_soc
@@ -81,6 +82,13 @@ class AscendPassManager:
         fusion = QkNormRopeFusionPass(config)
         if fusion.geometries:
             self.add(fusion)
+            opts = (getattr(config, "additional_config", None) or {}).get("ascend_gr", {})
+            if opts.get("enable_sid_fastpaths"):
+                from .ops.sid_mlp import qualifies, register
+
+                self.sid_mlp = qualifies(config)
+                if self.sid_mlp:
+                    register()
 
     def add(self, pass_):
         self.passes.append(pass_)
@@ -90,6 +98,10 @@ class AscendPassManager:
         for pass_ in self.passes:
             if pass_.is_applicable_for_range(compile_range):
                 pass_(gm.graph)
+        if self.sid_mlp:
+            from .ops.sid_mlp import register, rewrite
+
+            rewrite(gm.graph, torch.ops.npu.npu_swiglu.default, register())
         gm.recompile()
         return gm
 
@@ -169,6 +181,18 @@ class AscendCompiler(CompilerInterface):
             for name in ("qkv_fusion.py", "ops/qkv_kernel.py")
         }
         self._options = compiler_options(vllm_config)
+        if (
+            (getattr(vllm_config, "additional_config", None) or {})
+            .get("ascend_gr", {})
+            .get("enable_sid_fastpaths")
+        ):
+            from .ops.sid_mlp import qualifies
+
+            for name in ("sid_capture.py", "ops/sid_mlp.py"):
+                fusion_sources[name] = hashlib.sha256(
+                    (Path(__file__).parent / name).read_bytes()
+                ).hexdigest()
+            fusion_sources["sid_mlp_enabled"] = str(qualifies(vllm_config))
         return {
             "torch_npu": torch_npu.__version__,
             "triton_ascend": _triton_ascend_version(),

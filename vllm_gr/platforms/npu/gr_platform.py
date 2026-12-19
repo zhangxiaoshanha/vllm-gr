@@ -37,9 +37,15 @@ def resolve_options(config, *, model=None):
         "stage_lm_head",
         "enable_static_kernel",
         "enable_super_kernel",
+        "enable_sid_fastpaths",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+    for key in (
+        "stage_lm_head",
+        "enable_static_kernel",
+        "enable_super_kernel",
+        "enable_sid_fastpaths",
+    ):
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.

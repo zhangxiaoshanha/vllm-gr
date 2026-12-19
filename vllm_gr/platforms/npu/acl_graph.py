@@ -183,6 +183,8 @@ class DecodeGraph:
     suffix_bank: PackedSuffixKV
     graph: object = None
     output: torch.Tensor | None = None
+    shorter: dict[int, DecodeGraph] = field(default_factory=dict)
+    hits: set[str] = field(default_factory=set)
 
     @property
     def ready(self) -> bool:
@@ -237,6 +239,17 @@ class AscendGraphManager:
             else gr.beam_max_decode_steps
         )
         self.steps = max(0, depth - 1)
+        self.sid_enabled = bool(
+            options.get("enable_sid_fastpaths")
+            and table is not None
+            and table.enabled
+            and table.format == TRIE_TABLE_FORMAT
+            and self.steps in (2, 3)
+            and not options.get("enable_static_kernel")
+            and not options.get("enable_super_kernel")
+            and config.model_config.dtype == torch.bfloat16
+        )
+        self.sid_workspace = None
         self.piecewise_shape = self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
         widths = set(gr.beam_graph_widths or ())
@@ -334,6 +347,11 @@ class AscendGraphManager:
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
             "options": self.options,
+            **(
+                {"sid_mlp": bool(getattr(self.runner, "sid_mlp", False))}
+                if getattr(self, "sid_enabled", False)
+                else {}
+            ),
         }
 
     def _has_graph_resources(self) -> bool:
@@ -464,6 +482,13 @@ class AscendGraphManager:
         with torch.npu.stream(self.capture_stream):
             self._warm_capture(forward)
             self.capture_stream.synchronize()
+            if getattr(self, "sid_enabled", False) and isinstance(entry, DecodeGraph):
+                from .sid_capture import active_decode
+
+                bindings = active_decode()
+                if bindings is not None:
+                    bindings.pending.clear()
+                    bindings.hits.clear()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
             if super_kernel and not callable(getattr(entry.graph, "super_kernel_optimize", None)):
@@ -551,7 +576,52 @@ class AscendGraphManager:
             bank,
         )
         self.decode[(batch, width)] = entry
-        self._capture(entry, metadata)
+        if not self.sid_enabled:
+            self._capture(entry, metadata)
+            return
+        from .runtime import is_a2_soc
+        from .sid_capture import DecodeBindings, bind_decode
+        from .sid_plan import compact_views, expansion, supported_bank
+
+        if not supported_bank(tuple(bank.storage.shape)) or not is_a2_soc(
+            torch.npu.get_soc_version()
+        ):
+            self._capture(entry, metadata)
+            return
+        if (
+            getattr(self.runner, "sid_mlp", False)
+            and rows in (128, 512)
+            and self.sid_workspace is None
+        ):
+            from .ops.sid_mlp import workspace_elements
+
+            self.sid_workspace = bank.storage.new_empty(workspace_elements())
+
+        def capture(target):
+            binding = DecodeBindings(self.runner.get_model(), target.metadata, self.sid_workspace)
+            with bind_decode(binding):
+                self._capture(target, target.metadata)
+            target.hits.update(binding.hits)
+
+        capture(entry)
+        widths = self.gr.deployment.beam_width
+        if (
+            self.gr.npu_xllm_beam_decision
+            or not widths
+            or set(widths) != {width}
+            or len(widths) != self.steps + 1
+        ):
+            return
+        bank.expansion = expansion(bank.storage.shape[1], self.steps)
+        bank.compact_caches = compact_views(bank.storage, bank.caches, bank.expansion)
+        for live, caches in bank.compact_caches.items():
+            # Each capture binds a different view, but shares the staging tensors.
+            compact = BeamDecodeMetadata(
+                table, lengths, caches, 0, step_tensor=step, beam_slots=slots
+            )
+            short = DecodeGraph(entry.ids, entry.positions, compact, bank)
+            entry.shorter[live] = short
+            capture(short)
 
     def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None):
         cache = self.runner.kv_cache
@@ -641,10 +711,12 @@ class AscendGraphManager:
         batch = metadata.prefix_lens.shape[0]
         width = ids.numel() // batch
         entry = self.decode.get((batch, width))
+        if entry is not None and metadata.suffix_caches is not entry.suffix_bank.caches:
+            entry = entry.shorter.get(metadata.decode_step + 1)
         if (
             entry is None
             or not entry.ready
-            or metadata.suffix_caches is not entry.suffix_bank.caches
+            or metadata.suffix_caches is not entry.metadata.suffix_caches
             or metadata.block_table.shape[1] > self.cols
             or not 0 <= metadata.decode_step < self.steps
         ):
@@ -806,6 +878,12 @@ class AscendGraphManager:
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if getattr(self, "sid_enabled", False):
+            status["sid_decode"] = {
+                f"{b}:{w}": {"operators": sorted(entry.hits), "shorter": sorted(entry.shorter)}
+                for (b, w), entry in self.decode.items()
+                if entry.ready
+            }
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise_graph import (
                 piecewise_capture_count,
@@ -828,6 +906,10 @@ class AscendGraphManager:
             for entry in (*self.decode.values(), *self.prefill.values()):
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)
+                if isinstance(entry, DecodeGraph):
+                    for short in entry.shorter.values():
+                        if short.graph is not None:
+                            cleanup.callback(short.graph.reset)
             if self.piecewise is not None:
                 from .piecewise_graph import release_piecewise
 
@@ -842,6 +924,7 @@ class AscendGraphManager:
         finally:
             self.piecewise = None
             self.decode.clear()
+            self.sid_workspace = None
             self.prefill.clear()
             self.pool = self.capture_stream = self.update_stream = None
             self.captured = False

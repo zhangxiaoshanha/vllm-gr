@@ -445,6 +445,7 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
+        self.enable_narrow_trie = False
         self._chunk = max_rows
         self._op: ConstraintOp | None = None
         self._root_tables: tuple[tuple[torch.Tensor, ...], ...] = ()
@@ -618,6 +619,29 @@ class AscendConstraintBackend:
                 raise ValueError("Trie tables and logits must be on the same device")
             compact = self._active_stage_vocab(logits)
             assert compact is None or isinstance(compact, TrieStageVocabulary)
+            if (
+                self.enable_narrow_trie
+                and compact is not None
+                and logits.device.type == "npu"
+                and len(levels) in (3, 4)
+                and 0 <= metadata.current_step < len(levels)
+                and 1 <= metadata.top_k <= 256
+                and logits.is_contiguous()
+                and 0 < logits.numel() < 2**31
+                and logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and all(
+                    0 < level[2].numel() <= 128 for level in levels[: metadata.current_step + 1]
+                )
+                and metadata.temperatures.device == logits.device
+                and metadata.temperatures.ndim == 1
+                and metadata.temperatures.numel() in (1, logits.shape[0])
+                and metadata.temperatures.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                from .ops.narrow_trie import select
+
+                return build_constraint_output(
+                    *select(logits, metadata, levels, compact), logits=logits, top_k=metadata.top_k
+                )
             return _select_trie(logits, metadata, levels, compact)
         if self._op is None:
             raise RuntimeError("Ascend constraint backend is closed")

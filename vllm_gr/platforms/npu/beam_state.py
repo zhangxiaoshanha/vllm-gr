@@ -166,6 +166,8 @@ class PackedSuffixKV:
         self.batch_size = batch_size
         self.beam_width = beam_width
         self.steps = steps
+        self.expansion = None
+        self.compact_caches = {}
         self._offsets = (
             torch.arange(batch_size, dtype=torch.long, device=device)[:, None] * beam_width
         )

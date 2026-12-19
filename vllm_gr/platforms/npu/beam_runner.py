@@ -32,6 +32,7 @@ from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
 from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
 from .candidates import (
+    AscendConstraintBackend,
     StageProjection,
     TrieStageVocabulary,
     build_sid_stage_vocab,
@@ -66,6 +67,8 @@ def prepare_constraint_backend(
     metadata = backend.info.table_metadata
     if expected_depth is not None and metadata.depth != expected_depth:
         raise ValueError("Trie depth must match the configured Beam schedule")
+    if isinstance(backend, AscendConstraintBackend):
+        backend.enable_narrow_trie = getattr(runner, "sid_enabled", False)
     backend.prepare_stage_vocab(stage_lm_head)
     if metadata.max_degrees and runner.beam_execution is not None:
         # A narrower Trie can increase the row chunk and require more scratch.
@@ -134,6 +137,7 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        self._compact_history = False
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
@@ -380,6 +384,18 @@ class AscendBeamExecution:
                 steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
+            from .sid_plan import fixed_schedule
+
+            self._compact_history = bool(
+                self.suffix.expansion is not None
+                and metadata.beam_params.max_tokens == self.suffix.steps + 1
+                and not self.gr_config.npu_xllm_beam_decision
+                and fixed_schedule(
+                    width,
+                    metadata.beam_params.dynamic_beam_widths,
+                    metadata.beam_params.per_parent_beam_widths,
+                )
+            )
         params = metadata.beam_params
         use_xllm = runner.device.type == "npu" and supports_xllm_beam(
             self.gr_config,
@@ -396,6 +412,7 @@ class AscendBeamExecution:
             not metadata.is_last_stage
             and view.output_width == width
             and not use_xllm
+            and not self._compact_history
             and self._suffix_scratch is None
         ):
             compact_trie = (
@@ -409,10 +426,13 @@ class AscendBeamExecution:
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
         )
         table = self._refresh_prompt_table(rows)
+        caches = self.suffix.caches
+        if self._compact_history and step + 1 < self.suffix.steps:
+            caches = self.suffix.compact_caches[step + 1]
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
-            self.suffix.caches,
+            caches,
             step,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
@@ -524,6 +544,15 @@ class AscendBeamExecution:
 
     def _reorder_suffix(self, view, decision: BeamDecision, decode_step: int) -> None:
         assert self.suffix is not None
+        if self._compact_history:
+            if view.input_width != view.output_width or decision.group_prefix_sums is not None:
+                raise RuntimeError("Unexpected schedule change during compact suffix replay")
+            from .ops.suffix_history import advance
+
+            advance(
+                self.suffix.storage, decision.parent_indices, decode_step + 1, self.suffix.expansion
+            )
+            return
         if decision.group_prefix_sums is not None:
             reorder_xllm_suffix(
                 self.suffix, decision.parent_indices, decision.group_prefix_sums, decode_step
@@ -615,6 +644,7 @@ class AscendBeamExecution:
         self._rejected_stage = None
         self.suffix = None
         self._suffix_scratch = None
+        self._compact_history = False
         self._temperatures = None
         self._prefix_lens = None
         self._decode_positions = ()

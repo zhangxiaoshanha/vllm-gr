@@ -43,9 +43,16 @@ def _split_qkv_norm_rope(
     CORES: tl.constexpr,
     ROW_TILE: tl.constexpr,
     V_ROW_TILE: tl.constexpr,
+    suffix_k=None,
+    suffix_v=None,
+    step_ptr=None,
+    STEPS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
+    if STEPS:
+        slot = tl.load(step_ptr) - 1
+        valid_slot = (slot >= 0) & (slot < STEPS)
     rows_per_core = tl.cdiv(num_tokens, CORES)
     first_row = pid * rows_per_core
     last_row = min(first_row + rows_per_core, num_tokens)
@@ -154,6 +161,16 @@ def _split_qkv_norm_rope(
             mask=valid[:, None] & (kv_cols[None, :] < KV_SIZE),
         )
 
+        if STEPS:
+            # Preserve the regular K/V outputs for other users of the FX node.
+            offs = (rows[:, None] * KV_HEADS + kv_cols[None, :] // HEAD_DIM) * STEPS
+            target = (offs + slot) * HEAD_DIM + kv_cols[None, :] % HEAD_DIM
+            tl.store(
+                suffix_k + target,
+                k_rotated.reshape(ROW_TILE, KV_SIZE),
+                mask=valid_slot & valid[:, None] & (kv_cols[None, :] < KV_SIZE),
+            )
+
     # V is unchanged by normalization and rotary embedding.
     v_rows = first_row + tl.arange(0, V_ROW_TILE)
     for _ in tl.range(tl.cdiv(rows_per_core, V_ROW_TILE)):
@@ -165,6 +182,10 @@ def _split_qkv_norm_rope(
             other=0,
         )
         tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
+        if STEPS:
+            offs = (v_rows[:, None] * KV_HEADS + kv_cols[None, :] // HEAD_DIM) * STEPS
+            target = (offs + slot) * HEAD_DIM + kv_cols[None, :] % HEAD_DIM
+            tl.store(suffix_v + target, values, mask=mask & valid_slot)
         v_rows += V_ROW_TILE
 
 
@@ -213,6 +234,14 @@ def fused_qkv_rmsnorm_rope(
     factor = 5 * q_size + 3 * kv_size + head_dim * 2 + q_heads * head_dim // 2
     row_tile = max(1, ub_size // qkv.element_size() // factor)
     v_row_tile = max(1, ub_size // qkv.element_size() // (kv_size + 1))
+    from ..sid_capture import active_decode
+
+    binding = active_decode()
+    dest = binding.destination(q_weight, k_weight, qkv, kv_size) if binding is not None else None
+    extra = {}
+    if dest is not None:
+        name, sk, sv, step = dest
+        extra = dict(suffix_k=sk, suffix_v=sv, step_ptr=step, STEPS=sk.shape[3])
     _split_qkv_norm_rope[(cores, 1, 1)](
         qkv,
         q,
@@ -234,5 +263,8 @@ def fused_qkv_rmsnorm_rope(
         cores,
         row_tile,
         v_row_tile,
+        **extra,
     )
+    if dest is not None:
+        binding.pending[name] = (q.data_ptr(), k.data_ptr(), v.data_ptr())
     return q, k, v

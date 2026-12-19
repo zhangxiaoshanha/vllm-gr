@@ -70,6 +70,8 @@ class AscendModelRunner:
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
+        self.sid_enabled = False
+        self.sid_mlp = False
         self._gr_attention_layers: tuple[Any, ...] = ()
         self._gr_pending_stage_sample: bool | Exception = False
 
@@ -131,6 +133,11 @@ class AscendModelRunner:
                 gc.collect()
                 torch.npu.empty_cache()
                 process_weights_after_loading(model, model_config, target_device)
+                opts = (self.vllm_config.additional_config or {}).get("ascend_gr", {})
+                if opts.get("enable_sid_fastpaths"):
+                    from .ops.sid_mlp import qualifies, set_layout
+
+                    self.sid_mlp = qualifies(self.vllm_config) and set_layout(model, nz=True)
                 gc.collect()
                 torch.npu.empty_cache()
                 self.model = model.eval()
@@ -172,6 +179,10 @@ class AscendModelRunner:
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
         table = runtime_constraint_table(gr)
+        if options.get("enable_sid_fastpaths") and self.device.type == "npu":
+            from .runtime import is_a2_soc
+
+            self.sid_enabled = is_a2_soc(torch.npu.get_soc_version())
         if table is not None and table.enabled:
             self.constraint_backend = load_constraint_backend(
                 table,
@@ -285,7 +296,11 @@ class AscendModelRunner:
         signature = None
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            if not (
+                options.get("enable_static_kernel")
+                or options.get("enable_super_kernel")
+                or getattr(self, "sid_mlp", False)
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
@@ -296,9 +311,16 @@ class AscendModelRunner:
         # cache remains valid; GR projections and prompt KV are refreshed
         # through the existing reload lifecycle.
         try:
+            if getattr(self, "sid_mlp", False):
+                from .ops.sid_mlp import set_layout
+
+                if not set_layout(self.model, nz=False):
+                    raise RuntimeError("Cannot unpack SID weights before reload")
             reload_weights(
                 self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
             )
+            if getattr(self, "sid_mlp", False):
+                self.sid_mlp = set_layout(self.model, nz=True)
             if self.beam_execution is not None:
                 self.beam_execution.refresh_projection_weights()
             self.synchronize()

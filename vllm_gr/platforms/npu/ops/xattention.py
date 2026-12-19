@@ -39,6 +39,8 @@ def xattention_decode(
     *,
     step_tensor: torch.Tensor | None = None,
     beam_slots: torch.Tensor | None = None,
+    appended: bool = False,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Append the current Beam KV and run fused shared/unshared attention.
 
@@ -78,16 +80,10 @@ def xattention_decode(
         if beam_slots is not None
         else torch.arange(batch, dtype=torch.int32, device=query.device)
     )
-    ops.cache_unshared_kv(
-        suffix_k,
-        suffix_v,
-        key.contiguous(),
-        value.contiguous(),
-        slots,
-        step,
-    )
+    if not appended:
+        ops.cache_unshared_kv(suffix_k, suffix_v, key.contiguous(), value.contiguous(), slots, step)
 
-    return ops.x_attention(
+    args = (
         query.contiguous(),
         paged_kv[0],
         paged_kv[1],
@@ -99,6 +95,29 @@ def xattention_decode(
         step,
         float(scale),
     )
+    if out is not None:
+        from vllm_gr.ops.npu._xattention_out import get_x_attention_out
+        from ..sid_capture import active_decode
+
+        op = get_x_attention_out(out)
+        if (
+            op is not None
+            and out.shape == query.shape
+            and out.dtype == query.dtype
+            and out.device == query.device
+            and out.is_contiguous()
+            and all(
+                t.untyped_storage().data_ptr() != out.untyped_storage().data_ptr()
+                for t in args
+                if isinstance(t, torch.Tensor)
+            )
+        ):
+            op(*args, out)
+            binding = active_decode()
+            if binding is not None:
+                binding.hits.add("xattention_out")
+            return out
+    return ops.x_attention(*args)
 
 
 __all__ = ["is_available", "xattention_decode"]

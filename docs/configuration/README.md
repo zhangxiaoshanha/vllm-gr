@@ -349,6 +349,26 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
+### Optional Ascend SID fast paths
+
+`additional_config.ascend_gr.enable_sid_fastpaths` is a worker option. Its default
+is `false`. Set it explicitly in the native vLLM configuration for the Ascend
+backend. It does not change the artifact or the request schema.
+
+```python
+additional_config = {
+    "ascend_gr": {"stage_lm_head": True, "enable_sid_fastpaths": True}
+}
+```
+
+For serving, pass the same object with
+`--additional-config '{"ascend_gr":{"stage_lm_head":true,"enable_sid_fastpaths":true}}'`.
+Use `constraint_trie_v1` with a three- or four-stage schedule. Stage projection
+must be available for the narrow selector. The graph-specific paths require BF16
+FULL Decode on A2 with beam width 32 or 128. Short capacity graphs additionally
+require a constant width and `gr.npu_xllm_beam_decision: false`. The switch does
+not change xLLM decision settings. See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
+
 ### User-history KV residency
 
 Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
