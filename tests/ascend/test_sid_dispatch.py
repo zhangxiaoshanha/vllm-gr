@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Dispatch smoke tests with no device library installed."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_gr.platforms.npu.ops import xattention
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
+    from vllm_gr.ops.npu import _xattention_out
+
+    events = []
+    x = torch.empty(2, 2, 128)
+    k = torch.empty(2, 1, 128)
+    suffix = torch.empty(1, 2, 1, 2, 128)
+    args = (
+        x,
+        k,
+        k.clone(),
+        torch.empty(2, 1, 1, 1, 128),
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.ones(1, dtype=torch.int32),
+        suffix,
+        suffix.clone(),
+        0,
+        0.125,
+    )
+    out = torch.empty_like(x)
+
+    def stock(*args):
+        events.append("stock")
+        return x
+
+    def direct(*args):
+        events.append("out")
+        assert args[-1] is out
+
+    ops = SimpleNamespace(x_attention=stock, cache_unshared_kv=lambda *a: events.append("cache"))
+    monkeypatch.setattr(xattention, "_custom_ops", lambda: ops)
+    monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: direct)
+    assert xattention.xattention_decode(*args, out=out, appended=True) is out
+    assert events == ["out"]
+    assert xattention.xattention_decode(*args, out=x) is x
+    assert events == ["out", "cache", "stock"]
+
+    monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: None)
+    assert xattention.xattention_decode(*args, out=out, appended=True) is x
+    assert events.pop() == "stock"
+
+    def fail(*args):
+        raise RuntimeError("after enqueue")
+
+    monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: fail)
+    with pytest.raises(RuntimeError, match="after enqueue"):
+        xattention.xattention_decode(*args, out=out, appended=True)
+    assert events == ["out", "cache", "stock"]

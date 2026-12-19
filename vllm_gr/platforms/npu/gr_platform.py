@@ -25,6 +25,12 @@ from .platform import AscendPlatform, require_v2_model_runner
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"
+_BOOL_OPTIONS = (
+    "stage_lm_head",
+    "enable_static_kernel",
+    "enable_super_kernel",
+    "enable_sid_fastpaths",
+)
 
 
 def resolve_options(config, *, model=None):
@@ -33,13 +39,9 @@ def resolve_options(config, *, model=None):
     if gr.npu_decode_execution == "cascade":
         raise ValueError("Native Ascend V2 supports only XAttention (xllm)")
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
-    if not isinstance(options, Mapping) or options.keys() - {
-        "stage_lm_head",
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    if not isinstance(options, Mapping) or options.keys() - set(_BOOL_OPTIONS):
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+    for key in _BOOL_OPTIONS:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.

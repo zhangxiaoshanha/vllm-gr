@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .sid_plan import CompactHistory, fixed_schedule
+
 if TYPE_CHECKING:
     from .ops.beam_kernel import BeamAdvanceWorkspace
 
@@ -136,7 +138,7 @@ def advance_beams(
 class PackedSuffixKV:
     """One exact batch/width suffix bank, shared with captured model graphs.
 
-    Only the current Decode slot is written by XAttention. At admission a
+    Decode writes only the current slot. At admission a
     bank's entire storage is zeroed; gathering the full time axis propagates
     zero into every future slot across arbitrary parent/width changes.
     """
@@ -166,6 +168,7 @@ class PackedSuffixKV:
         self.batch_size = batch_size
         self.beam_width = beam_width
         self.steps = steps
+        self.compact: CompactHistory | None = None
         self._offsets = (
             torch.arange(batch_size, dtype=torch.long, device=device)[:, None] * beam_width
         )
@@ -188,6 +191,18 @@ class PackedSuffixKV:
     @torch.inference_mode()
     def reset(self) -> None:
         self.storage.zero_()
+
+    def history_for(self, params) -> CompactHistory | None:
+        """Choose a layout once per session. Width changes need the full bank."""
+        if (
+            self.compact is not None
+            and params.max_tokens == self.steps + 1
+            and fixed_schedule(
+                self.beam_width, params.dynamic_beam_widths, params.per_parent_beam_widths
+            )
+        ):
+            return self.compact
+        return None
 
     def new_scratch(self, *, separate_kv: bool = False) -> torch.Tensor:
         """Allocate one compact stage-owned bank before same-width selection."""

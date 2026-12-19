@@ -32,6 +32,7 @@ from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
 from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
 from .candidates import (
+    AscendConstraintBackend,
     StageProjection,
     TrieStageVocabulary,
     build_sid_stage_vocab,
@@ -58,7 +59,12 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
 
 
 def prepare_constraint_backend(
-    runner, backend, *, stage_lm_head: bool, expected_depth: int | None = None
+    runner,
+    backend,
+    *,
+    stage_lm_head: bool,
+    expected_depth: int | None = None,
+    enable_narrow_trie: bool = False,
 ) -> None:
     """Check the selected plan before publishing an initial or replacement table."""
     if not backend.info.capabilities.host_routing:
@@ -66,6 +72,8 @@ def prepare_constraint_backend(
     metadata = backend.info.table_metadata
     if expected_depth is not None and metadata.depth != expected_depth:
         raise ValueError("Trie depth must match the configured Beam schedule")
+    if isinstance(backend, AscendConstraintBackend):
+        backend.enable_narrow_trie = stage_lm_head and enable_narrow_trie
     backend.prepare_stage_vocab(stage_lm_head)
     if metadata.max_degrees and runner.beam_execution is not None:
         # A narrower Trie can increase the row chunk and require more scratch.
@@ -134,6 +142,8 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        self.enable_narrow_trie = bool(options.get("enable_sid_fastpaths"))
+        self._compact_history = None
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
@@ -148,9 +158,7 @@ class AscendBeamExecution:
             from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
             if not isinstance(constraint_backend, VersionedConstraintTable):
-                prepare_constraint_backend(
-                    runner, constraint_backend, stage_lm_head=self.stage_lm_head
-                )
+                self._prepare_backend(constraint_backend)
         elif self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
@@ -187,6 +195,14 @@ class AscendBeamExecution:
         ):
             raise RuntimeError("Weight reload requires a drained GR session")
 
+    def _prepare_backend(self, backend):
+        prepare_constraint_backend(
+            self.runner,
+            backend,
+            stage_lm_head=self.stage_lm_head,
+            enable_narrow_trie=self.enable_narrow_trie,
+        )
+
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -196,9 +212,9 @@ class AscendBeamExecution:
             return
         if isinstance(self.constraint_backend, VersionedConstraintTable):
             for backend in self.constraint_backend.tables.values():
-                prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
+                self._prepare_backend(backend)
         elif self.constraint_backend is not None:
-            prepare_constraint_backend(self.runner, self.constraint_backend, stage_lm_head=True)
+            self._prepare_backend(self.constraint_backend)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:
@@ -380,6 +396,7 @@ class AscendBeamExecution:
                 steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
+            self._compact_history = self.suffix.history_for(metadata.beam_params)
         params = metadata.beam_params
         use_xllm = runner.device.type == "npu" and supports_xllm_beam(
             self.gr_config,
@@ -396,6 +413,7 @@ class AscendBeamExecution:
             not metadata.is_last_stage
             and view.output_width == width
             and not use_xllm
+            and self._compact_history is None
             and self._suffix_scratch is None
         ):
             compact_trie = (
@@ -409,10 +427,13 @@ class AscendBeamExecution:
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
         )
         table = self._refresh_prompt_table(rows)
+        caches = self.suffix.caches
+        if self._compact_history is not None:
+            caches = self._compact_history.views.get(step + 1, caches)
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
-            self.suffix.caches,
+            caches,
             step,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
@@ -524,6 +545,11 @@ class AscendBeamExecution:
 
     def _reorder_suffix(self, view, decision: BeamDecision, decode_step: int) -> None:
         assert self.suffix is not None
+        if self._compact_history is not None:
+            if view.input_width != view.output_width or decision.group_prefix_sums is not None:
+                raise RuntimeError("Unexpected schedule change during compact suffix replay")
+            self._compact_history.advance(decision.parent_indices, decode_step + 1)
+            return
         if decision.group_prefix_sums is not None:
             reorder_xllm_suffix(
                 self.suffix, decision.parent_indices, decision.group_prefix_sums, decode_step
@@ -615,6 +641,7 @@ class AscendBeamExecution:
         self._rejected_stage = None
         self.suffix = None
         self._suffix_scratch = None
+        self._compact_history = None
         self._temperatures = None
         self._prefix_lens = None
         self._decode_positions = ()

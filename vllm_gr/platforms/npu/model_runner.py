@@ -169,6 +169,13 @@ class AscendModelRunner:
         gr = GRConfig.from_vllm_config(self.vllm_config)
         assert gr.beam_max_width is not None
         options = resolve_options(self.vllm_config, model=self.get_model())
+        if options.get("enable_sid_fastpaths"):
+            from .runtime import is_a2_soc
+
+            # Resolve once on the bound worker, before preparing any table or graph.
+            options["enable_sid_fastpaths"] = self.device.type == "npu" and is_a2_soc(
+                torch.npu.get_soc_version()
+            )
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
         table = runtime_constraint_table(gr)
@@ -188,6 +195,7 @@ class AscendModelRunner:
                     backend,
                     stage_lm_head=bool(options.get("stage_lm_head")),
                     expected_depth=gr.constraint_depth,
+                    enable_narrow_trie=bool(options.get("enable_sid_fastpaths")),
                 ),
             )
         tokenizer = None

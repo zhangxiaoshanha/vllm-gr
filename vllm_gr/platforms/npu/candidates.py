@@ -379,6 +379,21 @@ class TrieStageVocabulary(StageVocabulary):
     token_to_column: tuple[torch.Tensor, ...]
 
 
+def _supports_narrow_trie(
+    logits: torch.Tensor,
+    metadata: ConstraintMetadata,
+    levels: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
+) -> bool:
+    """Check only kernel limits. The common selector validates the tensor ABI."""
+    return (
+        logits.device.type == "npu"
+        and len(levels) in (3, 4)
+        and metadata.top_k <= MAX_CONSTRAINED_TOP_K
+        and logits.numel() < 2**31
+        and all(0 < cols.numel() <= 128 for _, _, cols in levels[: metadata.current_step + 1])
+    )
+
+
 def _select_trie(
     logits: torch.Tensor,
     metadata: ConstraintMetadata,
@@ -445,6 +460,7 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
+        self.enable_narrow_trie = False
         self._chunk = max_rows
         self._op: ConstraintOp | None = None
         self._root_tables: tuple[tuple[torch.Tensor, ...], ...] = ()
@@ -618,6 +634,18 @@ class AscendConstraintBackend:
                 raise ValueError("Trie tables and logits must be on the same device")
             compact = self._active_stage_vocab(logits)
             assert compact is None or isinstance(compact, TrieStageVocabulary)
+            if (
+                self.enable_narrow_trie
+                and compact is not None
+                and _supports_narrow_trie(logits, metadata, levels)
+            ):
+                from .ops.narrow_trie import select_narrow_trie
+
+                return build_constraint_output(
+                    *select_narrow_trie(logits, metadata, levels, compact),
+                    logits=logits,
+                    top_k=metadata.top_k,
+                )
             return _select_trie(logits, metadata, levels, compact)
         if self._op is None:
             raise RuntimeError("Ascend constraint backend is closed")

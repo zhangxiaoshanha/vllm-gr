@@ -85,6 +85,33 @@ infinity. A completely invalid row produces no valid candidates. Exact score tie
 prefer the smaller token ID. These guards make the candidate contract explicit;
 they do not imply bitwise parity across different model kernels or devices.
 
+### SID fast paths
+
+The [opt-in worker setting](../../configuration/README.md#optional-ascend-sid-fast-paths)
+allows independent optimizations. Keep it off for the reference run.
+
+* For a compact Trie of depth 3 or 4 on A2, a narrow selector walks the actual
+  root's CSR levels. It sorts once when all visited degrees are at most 128
+  and top-k is at most 256. The existing selector handles other layouts.
+* For eligible BF16 FULL graphs the A2 QKV kernel also writes the current KV
+  slot. Skip the separate append only when the layer and all three result
+  pointers match. Keep regular Q, K and V outputs valid for other consumers.
+  The optional XAttention output binding uses the caller's contiguous buffer.
+  Without the binding the existing allocating kernel and copy remain active.
+* For fixed width without xLLM selection the manager captures shorter views
+  of the same bank. With P key and value planes and S slots, the final
+  expansion reads from offset P in units of one history per plane. A band
+  [lo, hi) is safe if S times hi does not exceed P plus (S-1) times lo.
+  Tail histories temporarily use completed planes' free slots before the
+  append. The next metadata object carries the correct view even on a graph
+  miss. Variable-width requests and xLLM keep the standard bank.
+
+These paths reuse the model's existing weight layouts. The graph paths
+exclude Static Kernel and SuperKernel. The graph status field
+`sid_decode` records capture hits on the full-capacity graph and the captured
+shorter lengths per shape. Use replay counters and a device trace to qualify
+actual execution. A capture hit alone does not prove a latency improvement.
+
 ### SID stage selection
 
 With [SID token families enabled](../../configuration/README.md#sid-token-families-without-a-catalog),
