@@ -197,6 +197,7 @@ def rewrite(graph, activation, replacement) -> int:
             or len(gate.users) != 1
         ):
             continue
+        tr = None
         if (
             gate.target == aten.linear.default
             and len(gate.args) >= 2
@@ -204,7 +205,7 @@ def rewrite(graph, activation, replacement) -> int:
             and gate.kwargs.get("bias") is None
         ):
             x, w = gate.args[:2]
-        elif gate.target == aten.mm.default:
+        elif gate.target in (aten.mm.default, aten.matmul.default):
             x, tr = gate.args
             if not isinstance(tr, torch.fx.Node) or tr.op != "call_function":
                 continue
@@ -234,7 +235,7 @@ def rewrite(graph, activation, replacement) -> int:
         node.args = (x, w)
         node.kwargs = {}
         graph.erase_node(gate)
-        if gate.target == aten.mm.default and not tr.users:
+        if tr is not None and not tr.users:
             graph.erase_node(tr)
         count += 1
     return count

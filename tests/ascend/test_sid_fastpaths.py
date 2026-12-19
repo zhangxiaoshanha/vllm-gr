@@ -114,14 +114,15 @@ def test_unambiguous_bindings():
         ((8192, 2048), -1, False, 0),
     ],
 )
-def test_exact_swiglu_chain(shape, dim, shared, expected):
+@pytest.mark.parametrize("product", [torch.ops.aten.mm.default, torch.ops.aten.matmul.default])
+def test_exact_swiglu_chain(shape, dim, shared, expected, product):
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     w = graph.placeholder("w")
     x.meta["val"] = torch.empty((128, shape[1]), device="meta", dtype=torch.bfloat16)
     w.meta["val"] = torch.empty(shape, device="meta", dtype=torch.bfloat16)
     t = graph.call_function(torch.ops.aten.t.default, (w,))
-    mm = graph.call_function(torch.ops.aten.mm.default, (x, t))
+    mm = graph.call_function(product, (x, t))
     activation = graph.call_function(torch.neg, (mm, dim))
     graph.output((activation, mm) if shared else activation)
     assert sid_mlp.rewrite(graph, torch.neg, torch.add) == expected

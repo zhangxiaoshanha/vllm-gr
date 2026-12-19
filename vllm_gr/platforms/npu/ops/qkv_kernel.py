@@ -51,12 +51,22 @@ def _split_qkv_norm_rope(
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
     if STEPS:
+        # Only whole tiles are bound for decode. Each core visits every
+        # CORES-th tile, so no per-head scatter mask is needed.
         slot = tl.load(step_ptr) - 1
-        valid_slot = (slot >= 0) & (slot < STEPS)
-    rows_per_core = tl.cdiv(num_tokens, CORES)
-    first_row = pid * rows_per_core
-    last_row = min(first_row + rows_per_core, num_tokens)
-    row_offsets = first_row + tl.arange(0, ROW_TILE)
+        first_tile = pid
+        stop_tile = num_tokens // ROW_TILE
+        stride = CORES
+        last_row = num_tokens
+        row_offsets = tl.arange(0, ROW_TILE)
+    else:
+        rows_per_core = tl.cdiv(num_tokens, CORES)
+        first_row = pid * rows_per_core
+        last_row = min(first_row + rows_per_core, num_tokens)
+        first_tile = 0
+        stop_tile = tl.cdiv(rows_per_core, ROW_TILE)
+        stride = 1
+        row_offsets = first_row + tl.arange(0, ROW_TILE)
     qk_cols = tl.arange(0, Q_SIZE + KV_SIZE)
     q_cols = tl.arange(0, Q_SIZE)
     kv_cols = tl.arange(0, KV_SIZE)
@@ -64,7 +74,7 @@ def _split_qkv_norm_rope(
     q_weight = tl.load(q_weight_ptr + rotary_cols)
     k_weight = tl.load(k_weight_ptr + rotary_cols)
 
-    for iteration in tl.range(tl.cdiv(rows_per_core, ROW_TILE)):
+    for iteration in tl.range(first_tile, stop_tile, stride):
         rows = row_offsets + iteration * ROW_TILE
         valid = rows < last_row
         qk = tl.load(
@@ -162,14 +172,24 @@ def _split_qkv_norm_rope(
         )
 
         if STEPS:
-            # Preserve the regular K/V outputs for other users of the FX node.
-            offs = (rows[:, None] * KV_HEADS + kv_cols[None, :] // HEAD_DIM) * STEPS
-            target = (offs + slot) * HEAD_DIM + kv_cols[None, :] % HEAD_DIM
-            tl.store(
-                suffix_k + target,
-                k_rotated.reshape(ROW_TILE, KV_SIZE),
-                mask=valid_slot & valid[:, None] & (kv_cols[None, :] < KV_SIZE),
+            # Preserve normal K/V outputs for any other consumers. Represent
+            # the cache write as a rectangle of heads with contiguous lanes.
+            start = iteration * ROW_TILE
+            values = tl.load(
+                input_ptr + rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :]
             )
+            tl.store(v_ptr + rows[:, None] * KV_SIZE + kv_cols[None, :], values)
+            if (slot >= 0) & (slot < STEPS):
+                head_rows = tl.arange(0, ROW_TILE * KV_HEADS)
+                base = start * KV_SIZE * STEPS + slot * HEAD_DIM
+                offsets = head_rows[:, None] * (STEPS * HEAD_DIM) + rotary_cols[None, :]
+                tl.store(
+                    suffix_k + base + offsets, k_rotated.reshape(ROW_TILE * KV_HEADS, HEAD_DIM)
+                )
+                tl.store(suffix_v + base + offsets, values.reshape(ROW_TILE * KV_HEADS, HEAD_DIM))
+
+    if STEPS:
+        return
 
     # V is unchanged by normalization and rotary embedding.
     v_rows = first_row + tl.arange(0, V_ROW_TILE)
@@ -182,10 +202,6 @@ def _split_qkv_norm_rope(
             other=0,
         )
         tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
-        if STEPS:
-            offs = (v_rows[:, None] * KV_HEADS + kv_cols[None, :] // HEAD_DIM) * STEPS
-            target = (offs + slot) * HEAD_DIM + kv_cols[None, :] % HEAD_DIM
-            tl.store(suffix_v + target, values, mask=mask & valid_slot)
         v_rows += V_ROW_TILE
 
 
@@ -239,6 +255,8 @@ def fused_qkv_rmsnorm_rope(
     binding = active_decode()
     dest = binding.destination(q_weight, k_weight, qkv, kv_size) if binding is not None else None
     extra = {}
+    if dest is not None and tokens % row_tile:
+        dest = None
     if dest is not None:
         name, sk, sv, step = dest
         extra = dict(suffix_k=sk, suffix_v=sv, step_ptr=step, STEPS=sk.shape[3])
