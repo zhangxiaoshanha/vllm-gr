@@ -112,19 +112,28 @@ def set_layout(model, *, nz: bool) -> bool:
         for layer, shape in pairs
     ):
         return False
-    for layer, _ in pairs:
-        weight = layer.weight
-        target = 29 if nz else 2
-        if (torch_npu.get_npu_format(weight) == 29) == nz:
-            continue
-        packed = torch_npu.npu_format_cast(weight.detach(), target)
-        if (torch_npu.get_npu_format(packed) == 29) != nz:
-            if nz:
-                set_layout(model, nz=False)
-                return False
-            raise RuntimeError("Cannot restore SID weights before reload")
-        weight.data = packed
-    return True
+    # torch-npu 2.10 defaults to ND even for an explicit cast to NZ. Its
+    # public config is write-only. Do not change layout policy for inference.
+    enable = nz and torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"disable"
+    if enable:
+        torch.npu.config.allow_internal_format = True
+    try:
+        for layer, _ in pairs:
+            weight = layer.weight
+            target = 29 if nz else 2
+            if (torch_npu.get_npu_format(weight) == 29) == nz:
+                continue
+            packed = torch_npu.npu_format_cast(weight.detach(), target)
+            if (torch_npu.get_npu_format(packed) == 29) != nz:
+                if nz:
+                    set_layout(model, nz=False)
+                    return False
+                raise RuntimeError("Cannot restore SID weights before reload")
+            weight.data = packed
+        return True
+    finally:
+        if enable:
+            torch.npu.config.allow_internal_format = False
 
 
 def _gate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

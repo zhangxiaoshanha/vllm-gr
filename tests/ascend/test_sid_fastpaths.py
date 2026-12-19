@@ -135,3 +135,50 @@ def test_exact_swiglu_chain(shape, dim, shared, expected):
 
 def test_option_off_does_not_need_runtime():
     assert not sid_mlp.qualifies(SimpleNamespace(additional_config={}))
+
+
+@pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize("failure", [False, True])
+def test_nz_cast_restores_worker_policy(monkeypatch, initial, failure):
+    import sys
+
+    config = SimpleNamespace(allow_internal_format=initial)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(config=config), raising=False)
+    weight = SimpleNamespace(
+        shape=(16, 16),
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="npu"),
+        is_contiguous=lambda: True,
+        storage_offset=lambda: 0,
+        detach=lambda: weight,
+        fmt=2,
+    )
+    layer = SimpleNamespace(bias=None, weight=weight)
+    monkeypatch.setattr(sid_mlp, "_weights", lambda model: [(layer, weight.shape)])
+
+    def cast(tensor, target):
+        assert config.allow_internal_format and target == 29
+        if failure:
+            raise RuntimeError("cast failed")
+        return SimpleNamespace(fmt=target)
+
+    def read_option(key):
+        assert key == "ALLOW_INTERNAL_FORMAT"
+        return b"enable" if config.allow_internal_format else b"disable"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            _C=SimpleNamespace(_npu_getOption=read_option),
+            npu_format_cast=cast,
+            get_npu_format=lambda t: t.fmt,
+        ),
+    )
+    if failure:
+        with pytest.raises(RuntimeError, match="cast failed"):
+            sid_mlp.set_layout(None, nz=True)
+    else:
+        assert sid_mlp.set_layout(None, nz=True)
+        assert weight.data.fmt == 29
+    assert config.allow_internal_format is initial

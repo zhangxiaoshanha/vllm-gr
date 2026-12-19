@@ -19,6 +19,11 @@ uses one staging slot per mixed core and schedules short tiles last. The
 20 cube cores. These dimensions are kernel contracts. A new shape requires
 independent numerical and timing validation. Other shapes use native operators.
 
+During initial load and drained weight reload, the worker temporarily enables
+internal formats if torch-npu disabled them. It restores the previous setting
+before graph capture, including on conversion errors. There is no need to set
+a process-wide format override for inference.
+
 The worker can import `vllm_gr_sid_mlp_ext` only when installed on its Python
 path. If the binding cannot load or the FX pattern does not match, the model
 keeps the native implementation. A native launch error propagates to the
