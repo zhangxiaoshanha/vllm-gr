@@ -246,10 +246,9 @@ class AscendGraphManager:
             and table is not None
             and table.enabled
             and table.format == TRIE_TABLE_FORMAT
-            and self.steps in (2, 3)
             and not options.get("enable_static_kernel")
             and not options.get("enable_super_kernel")
-            and config.model_config.dtype == torch.bfloat16
+            and config.model_config.dtype in (torch.float16, torch.bfloat16)
         )
         self.piecewise_shape = self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
@@ -568,14 +567,20 @@ class AscendGraphManager:
             bank,
         )
         self.decode[(batch, width)] = entry
-        plan = plan_for_bank(tuple(bank.storage.shape)) if self.sid_enabled else None
-        if plan is None:
+        if not self.sid_enabled:
             self._capture(entry, metadata)
             return
 
+        # The compiler owns A2 QKV eligibility. XAttention can bind its output
+        # independently, including when the bank cannot use shorter views.
         self._capture_bound_decode(entry)
+        # supports_xllm_beam already excludes Trie tables, even with the
+        # default decision setting. Only a fixed schedule can reuse this bank.
         widths = self.gr.deployment.beam_width
-        if self.gr.npu_xllm_beam_decision or tuple(widths or ()) != (width,) * (self.steps + 1):
+        if tuple(widths or ()) != (width,) * (self.steps + 1):
+            return
+        plan = plan_for_bank(tuple(bank.storage.shape))
+        if plan is None:
             return
         bank.compact = CompactHistory(
             bank.storage, plan, compact_views(bank.storage, bank.caches, plan)

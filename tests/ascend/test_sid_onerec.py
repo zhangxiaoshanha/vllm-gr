@@ -16,8 +16,19 @@ import pytest
 pytestmark = [pytest.mark.l3, pytest.mark.npu_test, pytest.mark.model_test]
 
 
-@pytest.mark.parametrize("depth,width", [(3, 128), (4, 128), (3, 32), (4, 32)])
-def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width):
+@pytest.mark.parametrize(
+    "depth,width,dtype",
+    [
+        (3, 128, "bfloat16"),
+        (4, 128, "bfloat16"),
+        (3, 32, "bfloat16"),
+        (4, 32, "bfloat16"),
+        (3, 64, "float16"),
+        (4, 96, "float16"),
+        (3, 16, "bfloat16"),
+    ],
+)
+def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width, dtype):
     model = os.getenv("ONEREC_MODEL")
     if not model or not Path(model).is_dir():
         pytest.skip("Set ONEREC_MODEL to the local OneRec-1.7B checkpoint")
@@ -38,11 +49,12 @@ def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width):
             "-c",
             "import runpy, sys; from pathlib import Path; "
             "runpy.run_path(sys.argv[1])['_check_sid_pair']("
-            "Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))",
+            "Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])",
             __file__,
             str(tmp_path),
             str(depth),
             str(width),
+            dtype,
         ],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         check=True,
@@ -50,7 +62,7 @@ def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width):
     )
 
 
-def _check_sid_pair(tmp_path: Path, depth: int, width: int) -> None:
+def _check_sid_pair(tmp_path: Path, depth: int, width: int, dtype: str) -> None:
     from transformers import AutoConfig, AutoTokenizer
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
@@ -80,7 +92,7 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int) -> None:
     for fast in (False, True):
         with GRLLM(
             model=model,
-            dtype="bfloat16",
+            dtype=dtype,
             enforce_eager=False,
             seed=0,
             compilation_config=CompilationConfig(
@@ -103,7 +115,6 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int) -> None:
                 worker_decision=True,
                 constraint_mode="table",
                 npu_stage_lm_head=True,
-                npu_xllm_beam_decision=False,
                 npu_bsnd_capture_specs="32,1;128,4",
                 beam_graph_enabled=True,
                 prefill_graph_enabled=True,
@@ -146,7 +157,8 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int) -> None:
                 if fast:
                     assert output == ref[batch, seed]
                     live = after["sid_decode"][f"{batch}:{width}"]
-                    assert live["shorter"] == list(range(1, depth - 1))
+                    expected = list(range(1, depth - 1)) if width % 32 == 0 else []
+                    assert live["shorter"] == expected
                     assert "qkv" in live["operators"]
                     if os.getenv("VLLM_GR_TEST_XATTENTION_OUT_REQUIRED") == "1":
                         assert "xattention_out" in live["operators"]

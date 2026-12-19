@@ -128,7 +128,8 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
         (32, 2, 12, 4),
     ],
 )
-def test_sid_qkv_matches_outputs_and_only_writes_live_slot(tokens, steps, q_heads, kv_heads):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sid_qkv_matches_outputs_and_only_writes_live_slot(tokens, steps, q_heads, kv_heads, dtype):
     from types import SimpleNamespace
 
     pytest.importorskip("torch_npu")
@@ -140,7 +141,7 @@ def test_sid_qkv_matches_outputs_and_only_writes_live_slot(tokens, steps, q_head
     from vllm_gr.platforms.npu.sid_capture import DecodeBindings, bind_decode
 
     torch.manual_seed(37)
-    x = torch.randn((tokens, (q_heads + 2 * kv_heads) * 128), device="npu", dtype=torch.bfloat16)
+    x = torch.randn((tokens, (q_heads + 2 * kv_heads) * 128), device="npu", dtype=dtype)
     qw, kw = x.new_empty(128).normal_(), x.new_empty(128).normal_()
     cache = x.new_empty((512, 128)).normal_()
     pos = torch.randint(0, 512, (tokens,), device="npu")

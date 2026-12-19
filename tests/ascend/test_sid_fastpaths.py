@@ -14,6 +14,7 @@ from vllm_gr.platforms.npu.sid_plan import (
     compact_views,
     expansion,
     fixed_schedule,
+    history_tile,
     plan_for_bank,
 )
 
@@ -60,6 +61,16 @@ def test_one_bank_with_dynamic_geometry(steps, layers, heads):
     assert views[steps - 1][0][0].storage_offset() == bank.numel() // steps
 
 
+@pytest.mark.parametrize(
+    "width,tile", [(32, 32), (64, 64), (96, 32), (128, 64), (160, 32), (256, 64)]
+)
+def test_history_tiles_cover_the_entire_beam(width, tile):
+    assert history_tile(width, live=1) == 32
+    assert history_tile(width, live=2) == tile
+    assert width % tile == 0
+    assert plan_for_bank((2, 12, 1, width, 4, 3, 128)) is not None
+
+
 def test_unsupported_schedule_and_geometry():
     assert fixed_schedule(32, None, None)
     assert fixed_schedule(32, (32, 32), (32, 32))
@@ -68,6 +79,8 @@ def test_unsupported_schedule_and_geometry():
     for shape in [
         (2, 28, 1, 32, 8, 3, 64),
         (2, 28, 1, 16, 8, 3, 128),
+        (2, 28, 1, 0, 8, 3, 128),
+        (2, 28, 1, 97, 8, 3, 128),
         (2, 28, 1, 128, 8, 4, 128),
         (2, 28, 65536, 128, 8, 3, 128),
         (2, 28, 1, 32, 0, 3, 128),

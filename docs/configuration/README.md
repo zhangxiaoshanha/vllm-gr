@@ -363,11 +363,12 @@ additional_config = {
 
 For serving, pass the same object with
 `--additional-config '{"ascend_gr":{"stage_lm_head":true,"enable_sid_fastpaths":true}}'`.
-Use `constraint_trie_v1` with a three- or four-stage schedule. Stage projection
-must be available for the narrow selector. The graph-specific paths require BF16
-FULL Decode on A2 with beam width 32 or 128. Short capacity graphs additionally
-require a constant width and `gr.npu_xllm_beam_decision: false`. The switch does
-not change xLLM decision settings. See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
+Use `constraint_trie_v1`. Stage projection is required for the narrow selector.
+FP16 and BF16 FULL Decode graphs can bind attention outputs independently of
+the suffix layout. Shorter views require a constant beam width divisible by
+32 and a three- or four-stage schedule. Keep the default xLLM setting. Trie
+tables already use the standard Beam decision path.
+See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
 
 ### User-history KV residency
 

@@ -48,8 +48,12 @@ def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
     monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: direct)
     assert xattention.xattention_decode(*args, out=out, appended=True) is out
     assert events == ["out"]
+    # Output binding does not require a fused QKV producer.
+    assert xattention.xattention_decode(*args, out=out) is out
+    assert events == ["out", "cache", "out"]
+    events.clear()
     assert xattention.xattention_decode(*args, out=x) is x
-    assert events == ["out", "cache", "stock"]
+    assert events == ["cache", "stock"]
 
     monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: None)
     assert xattention.xattention_decode(*args, out=out, appended=True) is x
@@ -61,4 +65,4 @@ def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
     monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: fail)
     with pytest.raises(RuntimeError, match="after enqueue"):
         xattention.xattention_decode(*args, out=out, appended=True)
-    assert events == ["out", "cache", "stock"]
+    assert events == ["cache", "stock"]

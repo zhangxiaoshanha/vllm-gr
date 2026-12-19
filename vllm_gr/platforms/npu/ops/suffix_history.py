@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..sid_plan import Expansion
+from ..sid_plan import Expansion, history_tile
 
 
 @triton.jit
@@ -54,11 +54,12 @@ def _restore(kv, N: tl.constexpr, LO: tl.constexpr, S: tl.constexpr):
 
 def advance(storage: torch.Tensor, parents: torch.Tensor, live: int, plan: Expansion):
     _, layers, batch, width, heads, steps, dim = storage.shape
+    tile = history_tile(width, live)
     if not (
         plan.planes == 2 * layers
         and steps in (2, 3)
         and dim == 128
-        and width in (32, 128)
+        and tile
         and 1 <= live < steps
         and parents.shape == (batch, width)
         and parents.device == storage.device
@@ -71,11 +72,10 @@ def advance(storage: torch.Tensor, parents: torch.Tensor, live: int, plan: Expan
     stride = n * 128
     offset = plan.planes * stride
     if live == 1 and steps == 3:
-        _expand[(plan.planes * n // 32,)](
-            flat, flat[offset:], parents, batch, width, heads, 1, 2, 32, False
+        _expand[(plan.planes * n // tile,)](
+            flat, flat[offset:], parents, batch, width, heads, 1, 2, tile, False
         )
         return
-    tile = 32 if live == 1 else min(width, 64)
     for lo, hi in plan.bands:
         _expand[((hi - lo) * n // tile,)](
             flat[offset + lo * live * stride :],

@@ -16,9 +16,17 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 @pytest.mark.parametrize("steps", [2, 3])
 @pytest.mark.parametrize(
-    "layers,heads,batch,width", [(8, 1, 2, 32), (7, 2, 1, 128), (28, 8, 1, 32)]
+    "layers,heads,batch,width,dtype",
+    [
+        (8, 1, 2, 32, torch.bfloat16),
+        (7, 2, 1, 128, torch.bfloat16),
+        (28, 8, 1, 32, torch.bfloat16),
+        (9, 2, 2, 64, torch.float16),
+        (9, 2, 2, 96, torch.float16),
+        (9, 2, 2, 96, torch.bfloat16),
+    ],
 )
-def test_suffix_matches_gather(steps, layers, heads, batch, width):
+def test_suffix_matches_gather(steps, layers, heads, batch, width, dtype):
     if os.getenv("TRITON_INTERPRET") == "1":
         device = "cpu"
     else:
@@ -32,7 +40,7 @@ def test_suffix_matches_gather(steps, layers, heads, batch, width):
     plan = expansion(layers, steps)
     shape = (2, layers, batch, width, heads, steps, 128)
     # Exactly representable payload, including repeated and reversed parents.
-    store = torch.full(shape, float("nan"), device=device, dtype=torch.bfloat16)
+    store = torch.full(shape, float("nan"), device=device, dtype=dtype)
     views = compact_views(store, range(layers), plan)
     for live in range(1, steps):
         current = torch.randn(

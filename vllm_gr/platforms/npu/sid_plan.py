@@ -44,6 +44,16 @@ def expansion(layers: int, steps: int) -> Expansion | None:
             return Expansion(planes, tuple(bands), tail)
 
 
+def history_tile(width: int, live: int) -> int:
+    """Both gather and tail restore require whole 32-row tiles.
+
+    The two-slot gather can use a wider tile only if it divides the width.
+    """
+    if width <= 0 or width % 32:
+        return 0
+    return 64 if live == 2 and width % 64 == 0 else 32
+
+
 def plan_for_bank(shape: tuple[int, ...]) -> Expansion | None:
     if len(shape) != 7:
         return None
@@ -52,10 +62,9 @@ def plan_for_bank(shape: tuple[int, ...]) -> Expansion | None:
         kv == 2
         and layers > 0
         and batch > 0
-        and width in (32, 128)
+        and history_tile(width, live=1)
         and heads > 0
         and dim == 128
-        and steps in (2, 3)
         and kv * layers * batch * width * heads * steps * dim < 2**31
     ):
         return None

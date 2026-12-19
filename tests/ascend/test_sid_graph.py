@@ -11,7 +11,24 @@ import torch
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
-def _manager(steps, *, enabled=True, xllm=False, widths=None):
+@pytest.mark.parametrize("last", [False, True])
+def test_default_xllm_decision_leaves_trie_history_to_standard_beam(last):
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import CONSTRAINT_TABLE_FORMAT, TRIE_TABLE_FORMAT
+    from vllm_gr.platforms.npu.ops.xllm_beam import supports_xllm_beam
+
+    table = SimpleNamespace(format=TRIE_TABLE_FORMAT)
+    gr = SimpleNamespace(
+        npu_xllm_beam_decision=GRConfig().npu_xllm_beam_decision,
+        constraint=SimpleNamespace(table=table),
+    )
+    args = (gr, 4, 64, 64, (64,) * 3, (64,) * 3, 64)
+    assert not supports_xllm_beam(*args, is_last=last, suffix_shape=(8, 2, 128))
+    table.format = CONSTRAINT_TABLE_FORMAT
+    assert supports_xllm_beam(*args, is_last=last, suffix_shape=(8, 2, 128))
+
+
+def _manager(steps, *, enabled=True, xllm=True, widths=None):
     pytest.importorskip("vllm")
     from vllm_gr.platforms.npu import acl_graph as m
 
@@ -40,6 +57,11 @@ def _manager(steps, *, enabled=True, xllm=False, widths=None):
     manager._static_kernel_initialized = False
 
     def capture(entry, md):
+        # The full-capacity graph may bind attention even without shorter views.
+        binding = m.active_decode()
+        assert (binding is not None) == enabled
+        if binding is not None:
+            assert binding.metadata is md
         entry.graph = Mock()
         entry.output = torch.tensor([md.suffix_caches["layer0"][0].shape[-2]])
 
@@ -51,7 +73,6 @@ def _manager(steps, *, enabled=True, xllm=False, widths=None):
     "options",
     [
         {"enabled": False},
-        {"xllm": True},
         {"widths": (32, 16, 32)},
         {"widths": (32, 32)},
     ],
@@ -63,9 +84,19 @@ def test_full_bank_without_short_graphs(options):
     assert entry.ready and not entry.shorter and entry.suffix_bank.compact is None
 
 
+@pytest.mark.parametrize("steps,width", [(3, 16), (4, 64)])
+def test_attention_binding_without_compact_history(steps, width):
+    m, manager = _manager(steps, widths=(width,) * (steps + 1))
+    manager._capture_decode(1, width)
+    entry = manager.decode[1, width]
+    assert entry.ready and not entry.shorter and entry.suffix_bank.compact is None
+    assert m.active_decode() is None
+
+
 @pytest.mark.parametrize("steps", [2, 3])
-def test_short_graph_identity(steps):
-    m, manager = _manager(steps)
+@pytest.mark.parametrize("xllm", [True, False])
+def test_short_graph_identity(steps, xllm):
+    m, manager = _manager(steps, xllm=xllm)
     manager._capture_decode(1, 32)
     entry = manager.decode[1, 32]
     bank = entry.suffix_bank
