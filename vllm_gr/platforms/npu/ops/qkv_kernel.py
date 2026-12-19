@@ -188,21 +188,19 @@ def _split_qkv_norm_rope(
                 )
                 tl.store(suffix_v + base + offsets, values.reshape(ROW_TILE * KV_HEADS, HEAD_DIM))
 
-    if STEPS:
-        return
-
-    # V is unchanged by normalization and rotary embedding.
-    v_rows = first_row + tl.arange(0, V_ROW_TILE)
-    for _ in tl.range(tl.cdiv(rows_per_core, V_ROW_TILE)):
-        valid = v_rows < last_row
-        mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
-        values = tl.load(
-            input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
-            mask=mask,
-            other=0,
-        )
-        tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
-        v_rows += V_ROW_TILE
+    if not STEPS:
+        # V is unchanged by normalization and rotary embedding.
+        v_rows = first_row + tl.arange(0, V_ROW_TILE)
+        for _ in tl.range(tl.cdiv(rows_per_core, V_ROW_TILE)):
+            valid = v_rows < last_row
+            mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
+            values = tl.load(
+                input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
+                mask=mask,
+                other=0,
+            )
+            tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
+            v_rows += V_ROW_TILE
 
 
 @lru_cache(maxsize=None)
