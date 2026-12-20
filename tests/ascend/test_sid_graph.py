@@ -2,17 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Short graph identity, reset, and fallback checks on host tensors."""
 
-from types import SimpleNamespace
+from __future__ import annotations
+
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+if TYPE_CHECKING:
+    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager, DecodeGraph
+    from vllm_gr.platforms.npu.attention import BeamDecodeMetadata
+
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
-@pytest.mark.parametrize("last", [False, True])
-def test_default_xllm_decision_leaves_trie_history_to_standard_beam(last):
+@pytest.mark.parametrize("last", [False, True])  # type: ignore[misc]
+def test_default_xllm_decision_leaves_trie_history_to_standard_beam(last: bool) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import CONSTRAINT_TABLE_FORMAT, TRIE_TABLE_FORMAT
     from vllm_gr.platforms.npu.ops.xllm_beam import supports_xllm_beam
@@ -28,7 +35,9 @@ def test_default_xllm_decision_leaves_trie_history_to_standard_beam(last):
     assert supports_xllm_beam(*args, is_last=last, suffix_shape=(8, 2, 128))
 
 
-def _manager(steps, *, enabled=True, xllm=True, widths=None):
+def _manager(
+    steps: int, *, enabled: bool = True, xllm: bool = True, widths: tuple[int, ...] | None = None
+) -> tuple[ModuleType, AscendGraphManager]:
     pytest.importorskip("vllm")
     from vllm_gr.platforms.npu import acl_graph as m
 
@@ -56,7 +65,7 @@ def _manager(steps, *, enabled=True, xllm=True, widths=None):
     manager.piecewise = None
     manager._static_kernel_initialized = False
 
-    def capture(entry, md):
+    def capture(entry: DecodeGraph, md: BeamDecodeMetadata) -> None:
         # The full-capacity graph may bind attention even without shorter views.
         binding = m.active_decode()
         assert (binding is not None) == enabled
@@ -69,23 +78,18 @@ def _manager(steps, *, enabled=True, xllm=True, widths=None):
     return m, manager
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"enabled": False},
-        {"widths": (32, 16, 32)},
-        {"widths": (32, 32)},
-    ],
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "enabled,widths", [(False, None), (True, (32, 16, 32)), (True, (32, 32))]
 )
-def test_full_bank_without_short_graphs(options):
-    _, manager = _manager(2, **options)
+def test_full_bank_without_short_graphs(enabled: bool, widths: tuple[int, ...] | None) -> None:
+    _, manager = _manager(2, enabled=enabled, widths=widths)
     manager._capture_decode(1, 32)
     entry = manager.decode[1, 32]
     assert entry.ready and not entry.shorter and entry.suffix_bank.compact is None
 
 
-@pytest.mark.parametrize("steps,width", [(3, 16), (4, 64)])
-def test_attention_binding_without_compact_history(steps, width):
+@pytest.mark.parametrize("steps,width", [(3, 16), (4, 64)])  # type: ignore[misc]
+def test_attention_binding_without_compact_history(steps: int, width: int) -> None:
     m, manager = _manager(steps, widths=(width,) * (steps + 1))
     manager._capture_decode(1, width)
     entry = manager.decode[1, width]
@@ -93,9 +97,9 @@ def test_attention_binding_without_compact_history(steps, width):
     assert m.active_decode() is None
 
 
-@pytest.mark.parametrize("steps", [2, 3])
-@pytest.mark.parametrize("xllm", [True, False])
-def test_short_graph_identity(steps, xllm):
+@pytest.mark.parametrize("steps", [2, 3])  # type: ignore[misc]
+@pytest.mark.parametrize("xllm", [True, False])  # type: ignore[misc]
+def test_short_graph_identity(steps: int, xllm: bool) -> None:
     m, manager = _manager(steps, xllm=xllm)
     manager._capture_decode(1, 32)
     entry = manager.decode[1, 32]

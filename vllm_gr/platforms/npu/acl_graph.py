@@ -24,6 +24,8 @@ from .sid_capture import DecodeBindings, active_decode, bind_decode
 from .sid_plan import CompactHistory, compact_views, plan_for_bank
 
 if TYPE_CHECKING:
+    from torch_npu.npu import NPUGraph
+
     from .piecewise_graph import BeamPiecewiseDescriptor
 
 
@@ -74,7 +76,7 @@ class PrefillGraph:
     scratch_slots: torch.Tensor
     block_table: torch.Tensor
     max_kvlen: int
-    graph: object = None
+    graph: NPUGraph | None = None
     output: torch.Tensor | None = None
     compact: torch.Tensor | None = None
     capturing: bool = False
@@ -183,7 +185,7 @@ class DecodeGraph:
     positions: torch.Tensor
     metadata: BeamDecodeMetadata
     suffix_bank: PackedSuffixKV
-    graph: object = None
+    graph: NPUGraph | None = None
     output: torch.Tensor | None = None
     shorter: dict[int, DecodeGraph] = field(default_factory=dict)
     hits: set[str] = field(default_factory=set)

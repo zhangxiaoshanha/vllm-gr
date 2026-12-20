@@ -21,8 +21,8 @@ from vllm_gr.platforms.npu.sid_plan import (
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
-@pytest.mark.parametrize("steps", [2, 3])
-def test_disjoint_expansion(steps):
+@pytest.mark.parametrize("steps", [2, 3])  # type: ignore[misc]
+def test_disjoint_expansion(steps: int) -> None:
     for layers in range(1, 161):
         plan = expansion(layers, steps)
         if plan is None:
@@ -39,9 +39,9 @@ def test_disjoint_expansion(steps):
             assert plan.tail == (7 if steps == 2 else 8)
 
 
-@pytest.mark.parametrize("steps", [2, 3])
-@pytest.mark.parametrize("layers,heads", [(6, 1), (11, 3), (28, 8), (36, 4)])
-def test_one_bank_with_dynamic_geometry(steps, layers, heads):
+@pytest.mark.parametrize("steps", [2, 3])  # type: ignore[misc]
+@pytest.mark.parametrize("layers,heads", [(6, 1), (11, 3), (28, 8), (36, 4)])  # type: ignore[misc]
+def test_one_bank_with_dynamic_geometry(steps: int, layers: int, heads: int) -> None:
     shape = (2, layers, 1, 32, heads, steps, 128)
     assert plan_for_bank(shape) is not None
     bank = torch.empty(shape, dtype=torch.bfloat16)
@@ -61,17 +61,17 @@ def test_one_bank_with_dynamic_geometry(steps, layers, heads):
     assert views[steps - 1][0][0].storage_offset() == bank.numel() // steps
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     "width,tile", [(32, 32), (64, 64), (96, 32), (128, 64), (160, 32), (256, 64)]
 )
-def test_history_tiles_cover_the_entire_beam(width, tile):
+def test_history_tiles_cover_the_entire_beam(width: int, tile: int) -> None:
     assert history_tile(width, live=1) == 32
     assert history_tile(width, live=2) == tile
     assert width % tile == 0
     assert plan_for_bank((2, 12, 1, width, 4, 3, 128)) is not None
 
 
-def test_unsupported_schedule_and_geometry():
+def test_unsupported_schedule_and_geometry() -> None:
     assert fixed_schedule(32, None, None)
     assert fixed_schedule(32, (32, 32), (32, 32))
     assert not fixed_schedule(32, (32, 16), None)
@@ -88,7 +88,7 @@ def test_unsupported_schedule_and_geometry():
         assert plan_for_bank(shape) is None
 
 
-def test_binding_restored_on_error():
+def test_binding_restored_on_error() -> None:
     assert active_decode() is None
     model = SimpleNamespace(modules=lambda: [])
     with pytest.raises(RuntimeError, match="injected"):
@@ -101,7 +101,7 @@ def test_binding_restored_on_error():
     assert active_decode() is None
 
 
-def test_unambiguous_bindings():
+def test_unambiguous_bindings() -> None:
     q, k = torch.ones(128), torch.ones(128)
     layer = SimpleNamespace(
         attn=SimpleNamespace(layer_name="a"),
@@ -122,7 +122,7 @@ def test_unambiguous_bindings():
     assert ambiguous.destination(q, k, x, 512) is None
 
 
-def test_binding_requires_a_fresh_matching_producer():
+def test_binding_requires_a_fresh_matching_producer() -> None:
     bindings = DecodeBindings(SimpleNamespace(modules=lambda: []), None)
     q, k, v = (torch.empty(2, 2) for _ in range(3))
     bindings.record("a", q, k, v)
@@ -139,7 +139,7 @@ def test_binding_requires_a_fresh_matching_producer():
         assert not bindings.consume("a", q, k, v)
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     "depth,step,degree,expected",
     [
         (3, 1, 128, True),
@@ -148,7 +148,9 @@ def test_binding_requires_a_fresh_matching_producer():
         (5, 0, 128, False),
     ],
 )
-def test_narrow_selector_checks_only_visited_levels(depth, step, degree, expected):
+def test_narrow_selector_checks_only_visited_levels(
+    depth: int, step: int, degree: int, expected: bool
+) -> None:
     from vllm_gr.platforms.npu.candidates import _supports_narrow_trie
 
     levels = [(None, None, torch.empty(degree if i == 1 else 32)) for i in range(depth)]

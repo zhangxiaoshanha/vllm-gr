@@ -187,12 +187,12 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
 
             execution = self._gr_execution or xattention
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
-            kwargs = {}
+            decode_kwargs: dict[str, torch.Tensor | bool | None] = {}
             binding = None
             if attn_metadata.step_tensor is not None:
                 from .sid_capture import active_decode
 
-                kwargs.update(
+                decode_kwargs.update(
                     step_tensor=attn_metadata.step_tensor, beam_slots=attn_metadata.beam_slots
                 )
                 binding = active_decode()
@@ -201,9 +201,9 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                     and binding is not None
                     and binding.metadata is attn_metadata
                 ):
-                    kwargs["appended"] = binding.consume(layer.layer_name, query, key, value)
+                    decode_kwargs["appended"] = binding.consume(layer.layer_name, query, key, value)
                     if output.is_contiguous():
-                        kwargs["out"] = output.view_as(query)
+                        decode_kwargs["out"] = output.view_as(query)
             result = execution.xattention_decode(
                 query,
                 key,
@@ -215,9 +215,9 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 suffix_v,
                 attn_metadata.decode_step,
                 self.scale,
-                **kwargs,
+                **decode_kwargs,
             )
-            if binding is not None and result is kwargs.get("out"):
+            if binding is not None and result is decode_kwargs.get("out"):
                 binding.hits.add("xattention_out")
             else:
                 output.copy_(result)

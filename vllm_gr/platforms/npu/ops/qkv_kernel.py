@@ -281,6 +281,6 @@ def fused_qkv_rmsnorm_rope(
         v_row_tile,
         **extra,
     )
-    if dest is not None:
+    if binding is not None and dest is not None:
         binding.record(name, q, k, v)
     return q, k, v

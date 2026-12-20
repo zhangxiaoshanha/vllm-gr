@@ -10,13 +10,15 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 pytestmark = [pytest.mark.l3, pytest.mark.npu_test, pytest.mark.model_test]
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     "depth,width,dtype",
     [
         (3, 128, "bfloat16"),
@@ -28,7 +30,9 @@ pytestmark = [pytest.mark.l3, pytest.mark.npu_test, pytest.mark.model_test]
         (3, 16, "bfloat16"),
     ],
 )
-def test_sid_decode_matches_stock(tmp_path: Path, monkeypatch, depth, width, dtype):
+def test_sid_decode_matches_stock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, width: int, dtype: str
+) -> None:
     model = os.getenv("ONEREC_MODEL")
     if not model or not Path(model).is_dir():
         pytest.skip("Set ONEREC_MODEL to the local OneRec-1.7B checkpoint")
@@ -69,13 +73,14 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int, dtype: str) -> None:
     from vllm_gr import GRLLM
     from vllm_gr.constraints.artifact import build_trie_artifact
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+    from vllm_gr.platforms.npu.ops import narrow_trie
     from vllm_gr.sampling_params import BeamSearchParams
 
     model = os.environ["ONEREC_MODEL"]
     tok = AutoTokenizer.from_pretrained(model, local_files_only=True)
     ids = tok.get_vocab()
     digest = compute_tokenizer_digest(tok)
-    rows = [
+    rows: list[tuple[int, ...]] = [
         (ids[f"<s_a_{a}>"], ids[f"<s_b_{b}>"], ids[f"<s_c_{c}>"])
         for a, b, c in itertools.product(range(width), range(4), range(4))
     ]
@@ -88,7 +93,7 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int, dtype: str) -> None:
     )
     path = tmp_path / "catalog.safetensors"
     path.write_bytes(data)
-    ref = {}
+    ref: dict[tuple[int, int], list[list[tuple[tuple[int, ...], float]]]] = {}
     for fast in (False, True):
         with GRLLM(
             model=model,
@@ -136,8 +141,10 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int, dtype: str) -> None:
                 beam_width=width, max_tokens=depth, temperature=0.7, ignore_eos=True
             )
 
-            def stats():
-                return llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            def stats() -> dict[str, Any]:
+                status = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+                assert isinstance(status, dict)
+                return status
 
             for batch, seed in ((1, 1), (4, 2), (4, 3), (1, 1)):
                 inputs = [
@@ -145,7 +152,13 @@ def _check_sid_pair(tmp_path: Path, depth: int, width: int, dtype: str) -> None:
                     for i in range(batch)
                 ]
                 before = stats()
-                resp = llm.beam_search(inputs, params, output_mode="compact")
+                # Observe only this request, excluding startup and readiness probes.
+                with patch.object(
+                    narrow_trie, "select_narrow_trie", wraps=narrow_trie.select_narrow_trie
+                ) as select:
+                    resp = llm.beam_search(inputs, params, output_mode="compact")
+                steps = {call.args[1].current_step for call in select.call_args_list}
+                assert steps == (set(range(depth)) if fast else set())
                 after = stats()
                 assert after["full_dispatches"] - before["full_dispatches"] == depth - 1
                 assert after["fallbacks"] == before["fallbacks"]

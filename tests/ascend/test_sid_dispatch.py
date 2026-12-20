@@ -14,7 +14,7 @@ from vllm_gr.platforms.npu.ops import xattention
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
+def test_attention_no_duplicate_write_or_launch_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.ops.npu import _xattention_out
 
     events = []
@@ -35,11 +35,11 @@ def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
     )
     out = torch.empty_like(x)
 
-    def stock(*args):
+    def stock(*args: object) -> torch.Tensor:
         events.append("stock")
         return x
 
-    def direct(*args):
+    def direct(*args: object) -> None:
         events.append("out")
         assert args[-1] is out
 
@@ -59,7 +59,7 @@ def test_attention_no_duplicate_write_or_launch_retry(monkeypatch):
     assert xattention.xattention_decode(*args, out=out, appended=True) is x
     assert events.pop() == "stock"
 
-    def fail(*args):
+    def fail(*args: object) -> None:
         raise RuntimeError("after enqueue")
 
     monkeypatch.setattr(_xattention_out, "get_x_attention_out", lambda _: fail)

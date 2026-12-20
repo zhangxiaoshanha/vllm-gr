@@ -116,9 +116,9 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     torch.testing.assert_close(fused[2], v, atol=0, rtol=0)
 
 
-@pytest.mark.l2
-@pytest.mark.npu_test
-@pytest.mark.parametrize(
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
     "tokens,steps,q_heads,kv_heads",
     [
         (32, 1, 16, 8),
@@ -128,8 +128,10 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
         (32, 2, 12, 4),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_sid_qkv_matches_outputs_and_only_writes_live_slot(tokens, steps, q_heads, kv_heads, dtype):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
+def test_sid_qkv_matches_outputs_and_only_writes_live_slot(
+    tokens: int, steps: int, q_heads: int, kv_heads: int, dtype: torch.dtype
+) -> None:
     from types import SimpleNamespace
 
     pytest.importorskip("torch_npu")

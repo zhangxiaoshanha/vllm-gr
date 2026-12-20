@@ -14,8 +14,8 @@ from vllm_gr.platforms.npu.sid_plan import compact_views, expansion
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 
-@pytest.mark.parametrize("steps", [2, 3])
-@pytest.mark.parametrize(
+@pytest.mark.parametrize("steps", [2, 3])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
     "layers,heads,batch,width,dtype",
     [
         (8, 1, 2, 32, torch.bfloat16),
@@ -26,7 +26,9 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
         (9, 2, 2, 96, torch.bfloat16),
     ],
 )
-def test_suffix_matches_gather(steps, layers, heads, batch, width, dtype):
+def test_suffix_matches_gather(
+    steps: int, layers: int, heads: int, batch: int, width: int, dtype: torch.dtype
+) -> None:
     if os.getenv("TRITON_INTERPRET") == "1":
         device = "cpu"
     else:
