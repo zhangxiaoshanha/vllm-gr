@@ -197,6 +197,7 @@ class AscendModelRunner:
                     backend,
                     stage_lm_head=bool(options.get("stage_lm_head")),
                     expected_depth=gr.constraint_depth,
+                    enable_narrow_trie=bool(options.get("enable_sid_fastpaths")),
                 ),
             )
         tokenizer = None

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -20,8 +20,11 @@ from .attention import (
 )
 from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
+from .sid_capture import DecodeBindings, active_decode, bind_decode
+from .sid_plan import CompactHistory, compact_views, plan_for_bank
 
 if TYPE_CHECKING:
+    from torch_npu.npu import NPUGraph
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
     from .piecewise_graph import BeamPiecewiseDescriptor
@@ -74,7 +77,7 @@ class PrefillGraph:
     scratch_slots: torch.Tensor
     block_table: torch.Tensor
     max_kvlen: int
-    graph: object = None
+    graph: NPUGraph | None = None
     output: torch.Tensor | None = None
     compact: torch.Tensor | None = None
     capturing: bool = False
@@ -183,8 +186,10 @@ class DecodeGraph:
     positions: torch.Tensor
     metadata: BeamDecodeMetadata
     suffix_bank: PackedSuffixKV
-    graph: object = None
+    graph: NPUGraph | None = None
     output: torch.Tensor | None = None
+    shorter: dict[int, DecodeGraph] = field(default_factory=dict)
+    hits: set[str] = field(default_factory=set)
 
     @property
     def ready(self) -> bool:
@@ -239,6 +244,15 @@ class AscendGraphManager:
             else gr.beam_max_decode_steps
         )
         self.steps = max(0, depth - 1)
+        self.sid_enabled = bool(
+            options.get("enable_sid_fastpaths")
+            and table is not None
+            and table.enabled
+            and table.format == TRIE_TABLE_FORMAT
+            and not options.get("enable_static_kernel")
+            and not options.get("enable_super_kernel")
+            and config.model_config.dtype in (torch.float16, torch.bfloat16)
+        )
         self.piecewise_shape = self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
         widths = set(gr.beam_graph_widths or ())
@@ -478,6 +492,9 @@ class AscendGraphManager:
         with torch.npu.stream(self.capture_stream):
             self._warm_capture(forward)
             self.capture_stream.synchronize()
+            bindings = active_decode()
+            if bindings is not None and bindings.metadata is metadata:
+                bindings.start_capture()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
             if super_kernel and not callable(getattr(entry.graph, "super_kernel_optimize", None)):
@@ -565,7 +582,36 @@ class AscendGraphManager:
             bank,
         )
         self.decode[(batch, width)] = entry
-        self._capture(entry, metadata)
+        if not self.sid_enabled:
+            self._capture(entry, metadata)
+            return
+
+        # The compiler owns A2 QKV eligibility. XAttention can bind its output
+        # independently, including when the bank cannot use shorter views.
+        self._capture_bound_decode(entry)
+        # supports_xllm_beam already excludes Trie tables, even with the
+        # default decision setting. Only a fixed schedule can reuse this bank.
+        widths = self.gr.deployment.beam_width
+        if tuple(widths or ()) != (width,) * (self.steps + 1):
+            return
+        plan = plan_for_bank(tuple(bank.storage.shape))
+        if plan is None:
+            return
+        bank.compact = CompactHistory(
+            bank.storage, plan, compact_views(bank.storage, bank.caches, plan)
+        )
+        for live, caches in bank.compact.views.items():
+            # Shorter graphs share the staging tensors and bind a view of the same bank.
+            compact = replace(metadata, suffix_caches=caches)
+            short = DecodeGraph(entry.ids, entry.positions, compact, bank)
+            entry.shorter[live] = short
+            self._capture_bound_decode(short)
+
+    def _capture_bound_decode(self, entry: DecodeGraph) -> None:
+        bindings = DecodeBindings(self.runner.get_model(), entry.metadata)
+        with bind_decode(bindings):
+            self._capture(entry, entry.metadata)
+        entry.hits.update(bindings.hits)
 
     def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None):
         cache = self.runner.kv_cache
@@ -655,10 +701,12 @@ class AscendGraphManager:
         batch = metadata.prefix_lens.shape[0]
         width = ids.numel() // batch
         entry = self.decode.get((batch, width))
+        if entry is not None and metadata.suffix_caches is not entry.suffix_bank.caches:
+            entry = entry.shorter.get(metadata.decode_step + 1)
         if (
             entry is None
             or not entry.ready
-            or metadata.suffix_caches is not entry.suffix_bank.caches
+            or metadata.suffix_caches is not entry.metadata.suffix_caches
             or metadata.block_table.shape[1] > self.cols
             or not 0 <= metadata.decode_step < self.steps
         ):
@@ -820,6 +868,12 @@ class AscendGraphManager:
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if getattr(self, "sid_enabled", False):
+            status["sid_decode"] = {
+                f"{b}:{w}": {"operators": sorted(entry.hits), "shorter": sorted(entry.shorter)}
+                for (b, w), entry in self.decode.items()
+                if entry.ready
+            }
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise_graph import (
                 piecewise_capture_count,
@@ -842,6 +896,10 @@ class AscendGraphManager:
             for entry in (*self.decode.values(), *self.prefill.values()):
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)
+                if isinstance(entry, DecodeGraph):
+                    for short in entry.shorter.values():
+                        if short.graph is not None:
+                            cleanup.callback(short.graph.reset)
             if self.piecewise is not None:
                 from .piecewise_graph import release_piecewise
 

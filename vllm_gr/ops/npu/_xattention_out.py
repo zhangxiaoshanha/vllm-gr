@@ -16,7 +16,8 @@ from types import ModuleType
 from typing import Any, cast
 
 _ADDON_MODULE = "vllm_gr_xattention_out_ext"
-_RUNTIME_DISTRIBUTIONS = ("torch", "torch-npu", "vllm", "vllm-ascend")
+_NATIVE_DISTRIBUTIONS = ("torch", "torch-npu", "vllm")
+_RUNTIME_DISTRIBUTIONS = (*_NATIVE_DISTRIBUTIONS, "vllm-ascend")
 _PROVIDER_SYMBOLS = {"aclnnXAttention", "aclnnXAttentionGetWorkspaceSize"}
 
 
@@ -36,6 +37,16 @@ def _same_file_identity(path: str, identity: dict[str, str]) -> bool:
     )
 
 
+def _runtime_versions() -> dict[str, str]:
+    """Choose required packages from the installed runtime, never the receipt."""
+    from vllm_gr.platforms import compat
+
+    versions = {name: importlib.metadata.version(name) for name in _NATIVE_DISTRIBUTIONS}
+    if not compat.matches_public_version(versions["vllm"], compat.SUPPORTED_VLLM_VERSION):
+        versions["vllm-ascend"] = importlib.metadata.version("vllm-ascend")
+    return versions
+
+
 def _binding_is_compatible(module: ModuleType) -> bool:
     """Check runtime and artifact consistency once before attention dispatch."""
     if module.__file__ is None:
@@ -51,9 +62,7 @@ def _binding_is_compatible(module: ModuleType) -> bool:
         or receipt["python_abi"] != list(sys.version_info[:2])
     ):
         return False
-    if receipt["runtime"] != {
-        name: importlib.metadata.version(name) for name in _RUNTIME_DISTRIBUTIONS
-    }:
+    if receipt["runtime"] != _runtime_versions():
         return False
     if not _same_file_identity(str(addon_path), receipt["addon"]):
         return False
