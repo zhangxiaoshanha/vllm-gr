@@ -99,6 +99,7 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     projection_accepts,
     worker_slice_workspace,
 )
+from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 METADATA_ABI = 1
@@ -213,7 +214,7 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 owner_generation=m.owner_generation,
             )
         req_ids = [binding.native_request_id for binding in self.owner.bindings]
-        out = ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[] for _ in req_ids])
+        out = GRModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[] for _ in req_ids])
         setattr(out, GR_WORKER_RESULT_ATTR, results)
         return out
 
@@ -266,7 +267,7 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             )
         req_ids = [binding.native_request_id for binding in self.owner.bindings]
         sampled = [([0] if produced else []) for _ in req_ids]
-        out = ModelRunnerOutput(
+        out = GRModelRunnerOutput(
             req_ids=req_ids,
             sampled_token_ids=sampled,
         )
@@ -301,12 +302,14 @@ def should_replay_decode_graph(
 def _get_unconstrained_head_layout(
     worker: Any,
 ) -> tuple[torch.Tensor, torch.Event] | None:
-    """Cache a read-only, vocabulary-contiguous Qwen3 head for Decode."""
+    """Cache a read-only, vocabulary-contiguous head for Decode."""
+    from vllm_gr.models import supports_transposed_head
+
     settings = deployment_for(getattr(worker, "vllm_config", None))
     if settings.unconstrained_head_layout != "transposed":
         return None
     hf_config = getattr(worker.model_config, "hf_config", None)
-    if getattr(hf_config, "architectures", None) != ["Qwen3ForCausalLM"]:
+    if not supports_transposed_head(hf_config):
         return None
     projection = eligible_head(worker)
     if projection is None:
@@ -670,16 +673,18 @@ class GPUBeamStageRunner:
 
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
-        if self.dynamic is not None:
-            self.dynamic.activate(BeamBatchExecutionView.from_stage_metadata(m).input_width)
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+        if self.dynamic is not None:
+            self.dynamic.activate(
+                BeamBatchExecutionView.from_stage_metadata(m).input_width, groups[0].block_size
+            )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].kv_cache_spec.block_size,
+                groups[0].block_size,
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -1182,7 +1187,7 @@ class AsyncGRRetireOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             if not owner.closed or owner.beam.workspace.execution_owner is owner:
                 raise RuntimeError("Asynchronous scheduling Worker release did not complete")
             m = self.metadata
-            out = ModelRunnerOutput(req_ids=[])
+            out = GRModelRunnerOutput(req_ids=[])
             setattr(
                 out,
                 GR_RETIRE_RESULT_ATTR,

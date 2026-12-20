@@ -221,7 +221,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     from tests.helpers.beam_requests import make_multi_batch_request
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine import engine_core_patch
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
 
     config = config_host(
         {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
@@ -232,13 +231,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     config.device_config = SimpleNamespace(device="npu")
     if beam:
         publish_test_limits(config, "npu")
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            constraint_backend=SimpleNamespace(
-                info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=trie_count))
-            )
-        )
-    )
 
     class Core:
         def _initialize_kv_caches(self, vllm_config: Any) -> None:
@@ -247,9 +239,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
         def __init__(self, vllm_config: Any) -> None:
             self.vllm_config = vllm_config
             self.scheduler = SimpleNamespace()
-            self.model_executor = SimpleNamespace(
-                collective_rpc=mock.Mock(side_effect=lambda function: [function(worker)])
-            )
+            self.model_executor = SimpleNamespace(collective_rpc=mock.Mock())
             self.input_queue: Queue[Any] = Queue()
 
         def pause_scheduler(
@@ -282,7 +272,8 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     # This test isolates child capacity activation. Full worker readiness has
     # independent cross-rank coverage in test_worker_readiness.py.
     monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", mock.Mock()
+        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness",
+        mock.Mock(return_value=trie_count),
     )
     raw_initialize = Core.__init__
     engine_core_patch.apply_engine_core_request_patches()
@@ -311,7 +302,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
             core.model_executor.collective_rpc.assert_not_called()
             continue
         assert core._gr_trie_count == core.scheduler._gr_trie_count == trie_count
-        core.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
+        core.model_executor.collective_rpc.assert_not_called()
         request = make_multi_batch_request()
         bad = msgspec.structs.replace(
             request,

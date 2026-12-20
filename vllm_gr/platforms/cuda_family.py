@@ -31,6 +31,7 @@ SUPPORTS_DYNAMIC_WIDTH = True
 def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") -> None:
     """Validate and finalize GR settings that CUDA-placement platforms share."""
     from vllm_gr.config import ConstraintMode, GRAttentionBackend, GRConfig
+    from vllm_gr.models import model_features
     from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
     gr = GRConfig.from_vllm_config(config)
@@ -46,7 +47,7 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
         compilation.mode is CompilationMode.VLLM_COMPILE
         and compilation.backend == "inductor"
         and model.dtype == torch.bfloat16
-        and model.hf_text_config.model_type == "qwen3"
+        and model_features(model.hf_text_config.model_type).preserve_bf16_rounding
         and model.quantization is None
     ):
         if gr.constraint_config.mode is ConstraintMode.TABLE:
@@ -71,11 +72,11 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
             for size in gr.deployment.beam_batch_sizes
         )
     ):
-        # vLLM 0.34.0 can fail when a multi-request GR Prefill graph
-        # captured with extensible KV is replayed after cache sizing.
+        # Keep multi-request Prefill graphs on the same KV allocation
+        # through cache sizing and replay.
         config.cache_config.enable_extensible_kv_cache = False
         logger.warning(
             "Using the fixed %s KV cache for multi-request GR Prefill FULL graphs "
-            "to avoid a replay failure with vLLM 0.34.0.",
+            "to keep the capture allocation stable during replay.",
             platform_name,
         )

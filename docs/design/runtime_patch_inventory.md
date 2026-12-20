@@ -11,6 +11,16 @@ process lifecycle.
 
 ## Activation and maintenance
 
+For vLLM 0.36.0rc0, native Ascend uses the empty-device build and the GR
+platform plugin. `AscendGRPlatform.prepare_gr_engine` installs GR-PATCH-016
+and GR-PATCH-024. `AscendWorker.init_device` also ensures allocator cleanup
+is installed. GR-PATCH-026 runs only during native Ascend model construction.
+GR-PATCH-019, GR-PATCH-021 and GR-PATCH-023 are retired.
+
+Verify ownership with `tests/contract/test_upstream_patch_contracts.py`.
+Run `bash tools/ci/run_native_npu_tests.sh ready` for the native contracts
+and the installed wheel tests for spawned EngineCore and User KV coverage.
+
 vLLM loads the GR general plugin in the processes that run inference. The
 plugin discovers an independent GR platform and checks runtime compatibility. See the
 [GR platform integration guide](module/platform_backend.md) for platform
@@ -81,23 +91,6 @@ platform class. Non-worker processes keep the vendor platform and the CUSTOM
 registry is never claimed.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
-
-### GR-PATCH-003 — FlatLogprobs Fast Append Override
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/logprobs_patch.py`
-
-Installer: `vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs`
-
-Risk: `medium`; process roles: `offline_frontend`, `api_server`
-
-The frontend appends flattened log probabilities through the GR implementation
-of the native fast-append method in
-[logprobs_patch.py](../../vllm_gr/v1/engine/logprobs_patch.py).
-Its arguments and the upstream flattened representation must stay compatible.
-The patch test checks offsets, ranks, and decoded tokens for empty and nonempty
-entries and omitted optional columns.
 
 ### GR-PATCH-004 — OpenAI Beam Serving Override
 
@@ -186,7 +179,8 @@ A direct EngineCore can first load GR inside the native constructor. The
 new constructor wrapper only handles subsequent calls. In that first call,
 `EngineCore._initialize_kv_caches` selects the Beam scheduler before native
 scheduler lookup. The wrapper skips selection if the constructor already
-performed it.
+performed it. If selection fails during KV initialization, native EngineCore
+shuts down the executor and propagates the original error.
 
 With `gr.user_kv.enabled`, the constructor also checks static requirements
 before native startup, including for direct EngineCore callers. After Worker
@@ -324,13 +318,29 @@ the live config without replacing its `additional_config` mapping.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+### GR-PATCH-026 - Ascend JIT model construction
+
+Scope: `backend`; backend ID: `ascend`
+
+Owner: `vllm_gr/platforms/npu/compilation.py`
+
+Installer: `vllm_gr.platforms.npu.compilation.jit_model_construction`
+
+Only in `VLLM_COMPILE` mode with the Ascend compiler, the wrapper disables AOT during
+native model construction for the selected
+Ascend compilation config before vLLM builds its compiler manager and Dynamo
+callable. The initializer is restored even if construction fails. Remove this
+hook once vLLM offers an equivalent backend option before initialization.
+
+Risk: `high`; process roles: `worker`
+
 ## Retired patches
 
-Retired IDs stay in the YAML inventory for traceability. They have no active
-installer and no entry in the checked list above.
+Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
 
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
+| `GR-PATCH-003` | `FlatLogprobs.append_fast` | vLLM 0.36 writes packed prompt and sample logprobs through `append_rows`. |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |

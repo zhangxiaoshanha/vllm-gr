@@ -102,7 +102,7 @@ unset VLLM_USE_V2_MODEL_RUNNER
 vllm serve /path/to/model --gr --config gpu-tuning.yaml
 ```
 
-The `unset` removes the retired ModelRunner V1 override. vLLM 0.34.0 rejects
+The `unset` removes the retired ModelRunner V1 override. vLLM rejects
 any value other than `1` and warns that `1` is redundant.
 
 The example's `beam_batch_sizes: [4]` accepts only four-prompt Beam calls,

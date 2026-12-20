@@ -4,7 +4,7 @@
 
 from functools import wraps
 
-from packaging.version import Version
+from vllm_gr.platforms import compat
 
 
 def check_runtime() -> dict[str, str]:
@@ -14,17 +14,19 @@ def check_runtime() -> dict[str, str]:
     from torch_npu.utils import get_cann_version
 
     versions = (
-        ("vLLM", vllm.__version__, "0.34.0"),
-        ("Torch", torch.__version__, "2.10.0"),
-        ("torch-npu", torch_npu.__version__, "2.10.0.post7"),
+        ("vLLM", vllm.__version__, compat.SUPPORTED_VLLM_VERSION),
+        ("Torch", torch.__version__, compat.SUPPORTED_NPU_TORCH_VERSION),
+        ("torch-npu", torch_npu.__version__, compat.SUPPORTED_TORCH_NPU_VERSION),
     )
     for name, actual, expected in versions:
-        if Version(actual).public != expected:
+        if not compat.matches_public_version(actual, expected):
             raise RuntimeError(f"Ascend requires {name} {expected}, found {actual}")
 
     cann = get_cann_version("CANN")
-    if not cann or cann.split("_", 1)[0] != "9.3.0":
-        raise RuntimeError(f"Ascend requires CANN 9.3.0, found {cann or 'unknown'}")
+    if not cann or cann.split("_", 1)[0] != compat.SUPPORTED_CANN_VERSION:
+        raise RuntimeError(
+            f"Ascend requires CANN {compat.SUPPORTED_CANN_VERSION}, found {cann or 'unknown'}"
+        )
     if not torch.npu.is_available():
         raise RuntimeError("No Ascend NPU is available")
     if not torch.distributed.is_backend_available("hccl"):
@@ -47,11 +49,7 @@ def check_device() -> None:
 
 
 def install_npu_allocator_compat() -> bool:
-    """Route the native Torch allocator cleanup through TorchNPU's allocator.
-
-    TorchNPU 2.10's private-use allocator does not implement DeviceAllocator,
-    which vLLM 0.34 calls through torch.accelerator during shutdown.
-    """
+    """Route accelerator cleanup on NPU devices through TorchNPU during shutdown."""
     import torch
 
     original = torch.accelerator.empty_cache

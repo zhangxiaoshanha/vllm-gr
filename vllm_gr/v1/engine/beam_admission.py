@@ -8,14 +8,17 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import (
-    runtime_constraint_table,
-)
 from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
+    validate_gr_batch_size,
     validate_gr_device_config,
+    validate_gr_generation_budget,
 )
-from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamBatchRequest
+from vllm_gr.v1.beam.batch_contracts import (
+    BeamBatchParams,
+    BeamBatchRequest,
+    validate_gr_batch_routing,
+)
 from vllm_gr.v1.beam.dispatch import validate_dispatch_request
 
 
@@ -54,35 +57,12 @@ def _reject_candidate_width_below_dynamic_schedule(
             )
 
 
-def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
-    """Fix constrained SID length to table depth; otherwise bound it by capacity."""
-    table = runtime_constraint_table(gr_config)
-    if table is not None and table.enabled and max_tokens != gr_config.constraint_depth:
-        raise ValueError(
-            f"effective generation length {max_tokens} must equal {table.format} depth "
-            f"({gr_config.constraint_depth})"
-        )
-    if max_tokens > gr_config.beam_max_decode_steps:
-        raise ValueError(
-            f"Decode steps {max_tokens} exceed runtime limit {gr_config.beam_max_decode_steps}"
-        )
-
-
-def validate_gr_batch_size(gr_config: GRConfig, count: int) -> None:
-    """Apply the engine's exact prompt counts on every backend, even with graphs off."""
-    sizes = gr_config.deployment.beam_batch_sizes
-    if count not in sizes:
-        raise ValueError(
-            f"Beam batch size {count} is not in gr.beam_batch_sizes={list(sizes)}. "
-            "List every required prompt count explicitly at startup."
-        )
-
-
 def validate_gr_request(
     request: BeamBatchRequest, *, config: Any = None, trie_count: int | None = None
 ) -> None:
     """Enforce the same deployment limits at the frontend and on direct Core submissions."""
     validate_dispatch_request(request, trie_count=trie_count)
+    validate_gr_batch_routing(request, parallel_config=getattr(config, "parallel_config", None))
     if config is not None:
         gr_config = GRConfig.from_vllm_config(config)
         validate_gr_batch_size(gr_config, len(request.items))

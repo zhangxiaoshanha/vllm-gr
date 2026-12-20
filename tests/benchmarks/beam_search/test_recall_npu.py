@@ -111,6 +111,7 @@ def recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, An
         metrics = json.loads(path.read_text())
         metrics["runtime_provenance"] = {
             "accelerator": "Ascend test",
+            "vllm": "0.36.0rc0",
             "runner_classes": ["AscendGRModelRunner"],
             "worker_identities": [
                 {"runner": "AscendGRModelRunner", "device": "npu:0", "native_v2": True}

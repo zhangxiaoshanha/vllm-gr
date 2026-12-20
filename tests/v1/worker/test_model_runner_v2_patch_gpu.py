@@ -381,6 +381,9 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
     monkeypatch.setattr(native.current_platform, "graph_pool_handle", lambda: (123, 456))
     monkeypatch.setattr(v2.torch.accelerator, "empty_cache", lambda: None)
     pool = type(native.current_platform)._global_graph_pool
+    # Profiling retires temporary graph resources, but serving reuses the loaded model.
+    processor = SimpleNamespace(_gr_vocab_slice=(13, 128))
+    worker._gr_vocab_slice_processors = (processor,)
     profile = v2.make_patched_profile_cudagraph_memory_v2(native.profile_cudagraph_memory)
     if failure:
         with pytest.raises(RuntimeError, match="capture failure"):
@@ -390,6 +393,8 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         # The mixed case also extrapolates the plan's seven FULL captures.
         assert profile(worker) == (20 if decode_only else 20 + 10 + 6 * 2) * mib
     assert events == ["capture", "native teardown"]
+    assert worker._gr_vocab_slice_processors == (processor,)
+    assert processor._gr_vocab_slice == (13, 128)
     assert type(native.current_platform)._global_graph_pool == pool
     assert worker.cudagraph_manager is None and worker._beam_decode_graph is None
     assert not any(

@@ -7,12 +7,12 @@ pre_upgrade_baseline:
   vllm_ascend: 0.22.1rc1
 current_runtime:
   cuda:
-    vllm: 0.34.0
+    vllm: 0.36.0rc0
   # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
   rocm:
-    vllm: 0.34.0
+    vllm: 0.36.0rc0
   npu:
-    vllm: 0.34.0
+    vllm: 0.36.0rc0
   mlu:
     vllm: 0.34.0
     vllm_mlu: 0.18.1
@@ -52,22 +52,6 @@ patches:
   risk: high
   contract: plugin-entrypoint
   removal_condition: runtime patch installation is no longer required
-- id: GR-PATCH-003
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/engine/logprobs_patch.py
-  installer: vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs
-  activation: the required frontend patch plan detects the method is not installed
-  validator_or_test:
-  - vllm_gr.v1.engine.logprobs_patch.validate_flat_logprobs_patch
-  - tests/patch/test_patch_initialization.py::test_flat_logprobs_patch_preserves_offsets_and_optional_columns
-  process_roles:
-  - offline_frontend
-  - api_server
-  target: vllm.logprobs.FlatLogprobs.append_fast
-  risk: medium
-  contract: null
-  removal_condition: the GR implementation is no longer needed or is available upstream
 - id: GR-PATCH-004
   scope: core
   backend_id: null
@@ -160,7 +144,7 @@ patches:
   activation: the shared EngineCore plan detects incomplete request
     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
     When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
-    before the native scheduler lookup.
+    before the native scheduler lookup. Native EngineCore owns executor cleanup on initialization failure.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
@@ -254,7 +238,7 @@ patches:
   backend_id: ascend
   owner: vllm_gr/platforms/npu/spawn_patch.py
   installer: vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch
-  activation: the selected Ascend integration installs or repairs spawn protection before importing the native worker
+  activation: AscendGRPlatform.prepare_gr_engine installs or repairs spawn protection before worker startup
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings
   - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_forces_spawn_only_when_npu_initialized
@@ -270,7 +254,8 @@ patches:
   backend_id: ascend
   owner: vllm_gr/platforms/npu/runtime.py
   installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
-  activation: Ascend GR runtime initialization and Ascend Worker device initialization
+  activation: AscendGRPlatform.prepare_gr_engine and AscendWorker.init_device install the device-scoped
+    allocator hook. The retired V1 batch reorder hook with the same historical ID is unrelated.
   validator_or_test:
   - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
   - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
@@ -300,7 +285,26 @@ patches:
   risk: high
   contract: mlu-config-additional-config-keys
   removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
+- id: GR-PATCH-026
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/platforms/npu/compilation.py
+  installer: vllm_gr.platforms.npu.compilation.jit_model_construction
+  activation: Only while the native Ascend runner creates a model in VLLM_COMPILE mode with the Ascend compiler.
+  validator_or_test:
+  - tests/ascend/test_compilation.py::test_jit_only_applies_to_vllm_compiled_modules
+  process_roles:
+  - worker
+  target: vllm.compilation.wrapper.TorchCompileWithNoGuardsWrapper.__init__
+  risk: high
+  contract: ascend-jit-before-backend-init
+  removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
 retired_patches:
+- id: GR-PATCH-003
+  historical_target: vllm.logprobs.FlatLogprobs.append_fast
+  reason: vLLM 0.36 writes packed prompt and sample logprobs through append_rows.
+  replacement_coverage:
+  - tests/patch/test_patch_initialization.py::test_native_packed_logprobs_bypass_append_fast
 - id: GR-PATCH-019
   historical_target: Ascend configuration sanitizer
   reason: Native Ascend reads GR settings directly from additional_config

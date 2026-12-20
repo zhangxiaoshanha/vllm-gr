@@ -23,6 +23,7 @@ _DORMANT_NPU_FILES = {
 
 _NATIVE_NPU_FILES = {
     "benchmarks/beam_search/test_performance_npu.py",
+    "platforms/test_ascend_startup_plan.py",
     "benchmarks/beam_search/test_recall_npu.py",
     "ci/test_npu_test_gate.py",
     "e2e/test_beam_search_performance_npu.py",

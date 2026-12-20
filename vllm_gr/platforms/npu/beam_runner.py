@@ -4,10 +4,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
-from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import HostRoots, SelectionRequest
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
@@ -27,6 +24,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
 from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
 from .attention import BeamDecodeMetadata
@@ -104,36 +102,6 @@ def _retire_bound(runner, frame):
         if isinstance(runner._gr_pending_stage_sample, Exception):
             runner._gr_pending_stage_sample = False
     return result
-
-
-def _logical_output(ids=(), *, rejected=False):
-    output = ModelRunnerOutput(
-        req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
-    )
-    # The GR core's 0.30 accounting interface still names this lookup;
-    # native vLLM 0.34 constructs it from req_ids at the scheduler boundary.
-    output.req_id_to_index = {rid: index for index, rid in enumerate(ids)}
-    return output
-
-
-def _validation_frame(frame):
-    """View the 0.34 native schedule through GR's current shared validator.
-
-    There is no resumed-request path in this owned runner. Keep the small
-    schema bridge local until the upstream GR 0.34 migration lands.
-    """
-    cached = frame.scheduled_cached_reqs
-    return SimpleNamespace(
-        gr_stage_metadata=getattr(frame, GR_STAGE_OUTPUT_ATTR),
-        num_scheduled_tokens=frame.num_scheduled_tokens,
-        total_num_scheduled_tokens=frame.total_num_scheduled_tokens,
-        scheduled_new_reqs=frame.scheduled_new_reqs,
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=cached.req_ids,
-            num_computed_tokens=cached.num_computed_tokens,
-            resumed_req_ids=(),
-        ),
-    )
 
 
 class AscendBeamExecution:
@@ -246,9 +214,8 @@ class AscendBeamExecution:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        validation = _validation_frame(frame)
-        session = self.session or validate_dispatch_session(validation)
-        (metadata,) = validate_dispatch_step(validation, session, previous=self.previous)
+        session = self.session or validate_dispatch_session(frame)
+        (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
@@ -467,7 +434,7 @@ class AscendBeamExecution:
             failed_dispatch, failure = self._rejected_stage
             self.previous = metadata
             return attach_stage_receipt(
-                _logical_output(view.request_ids, rejected=True),
+                GRModelRunnerOutput.logical(view.request_ids, rejected=True),
                 metadata,
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
@@ -536,7 +503,7 @@ class AscendBeamExecution:
             decision = BeamDecision(state, parents)
         self.beams = decision.state
         self.previous = metadata
-        output = _logical_output(view.request_ids)
+        output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
         if metadata.kind is GRStageKind.DECODE:
@@ -676,7 +643,7 @@ class AscendBeamExecution:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
             self.last_retirement = metadata
-        output = _logical_output()
+        output = GRModelRunnerOutput.logical()
         setattr(
             output,
             GR_RETIRE_RESULT_ATTR,

@@ -14,6 +14,45 @@ from vllm_gr.platforms.npu.ops import xattention
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_native_output_binding_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools.npu.xattention_out import build
+    from vllm_gr.ops.npu import _xattention_out
+    from vllm_gr.platforms import compat
+
+    versions = {
+        "vllm": compat.SUPPORTED_VLLM_VERSION + "+empty",
+        "torch": compat.SUPPORTED_NPU_TORCH_VERSION + "+cpu",
+        "torch-npu": compat.SUPPORTED_TORCH_NPU_VERSION,
+    }
+    # A lookup of the external plugin would fail on the native CI image.
+    monkeypatch.setattr(build.importlib.metadata, "version", versions.__getitem__)
+    receipt = build.runtime_versions()
+    assert receipt == versions == _xattention_out._runtime_versions()
+    versions["torch-npu"] = "2.10.0.post7"
+    assert receipt != _xattention_out._runtime_versions()
+    with pytest.raises(RuntimeError, match="torch-npu"):
+        build.runtime_versions()
+
+
+def test_legacy_output_binding_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools.npu.xattention_out import build
+    from vllm_gr.ops.npu import _xattention_out
+
+    versions = {
+        "vllm": "0.34.0+empty",
+        "torch": "2.10.0+cpu",
+        "torch-npu": "2.10.0.post7",
+        "vllm-ascend": "0.34.0rc1",
+    }
+    monkeypatch.setattr(build.importlib.metadata, "version", versions.__getitem__)
+    receipt = build.runtime_versions()
+    assert receipt == versions == _xattention_out._runtime_versions()
+    versions["vllm-ascend"] = "0.34.0rc2"
+    assert receipt != _xattention_out._runtime_versions()
+    with pytest.raises(ValueError, match="vllm-ascend"):
+        build.runtime_versions()
+
+
 def test_attention_no_duplicate_write_or_launch_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.ops.npu import _xattention_out
 

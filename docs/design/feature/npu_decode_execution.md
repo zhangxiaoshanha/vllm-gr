@@ -139,8 +139,20 @@ full heads with the same stage domain when checking correctness.
 
 ### Caller-owned XAttention output
 
-The attention layer supplies the destination tensor. The native backend
-copies the result returned by `x_attention` into that tensor.
+The attention layer supplies the destination tensor. By default the native
+backend copies the result returned by `x_attention` into that tensor. For
+[SID fast paths](#sid-fast-paths), build the optional output binding in the
+same environment as GR, after the xLLM operators and their Python binding:
+
+```bash
+python tools/npu/xattention_out/build.py --execute \
+    --xllm-ops-dir "$XLLM_OPS_DIR" --output-dir "$NEW_BUILD_DIR"
+export PYTHONPATH="$NEW_BUILD_DIR/lib:${PYTHONPATH:-}"
+```
+
+The native build checks the pinned Torch, torch-npu and vLLM versions.
+The legacy provider also checks vllm-ascend. A missing or stale binding
+keeps the default copy path.
 
 ### Decode graph capture
 

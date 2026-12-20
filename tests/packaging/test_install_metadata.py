@@ -94,9 +94,9 @@ def _load_setup_module() -> _SetupModule:
                 "safetensors>=0.6.2",
                 "PyYAML>=6.0",
                 "numpy==2.2.6",
-                "vllm==0.34.0",
-                "torch==2.10.0",
-                "torch-npu==2.10.0.post7",
+                "vllm==0.36.0rc0",
+                "torch==2.14.0",
+                "torch-npu==2.14.0",
             },
             {"msgspec", "regex", "safetensors", "pyyaml", "vllm", "torch", "torch-npu"},
             {"vllm-ascend", "triton-ascend"},
@@ -232,12 +232,17 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
-    _assert_version(version_source, f"0.34.0{suffix}")
+    _assert_version(version_source, f"0.36.0rc0{suffix}")
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("release_tag", "next_release"),
-    [(None, "0.34.0"), ("0.30.0", "0.34.0"), ("0.34.0", "0.34.1"), ("0.34.0rc1", "0.34.0rc2")],
+    [
+        (None, "0.36.0rc0"),
+        ("0.34.0", "0.36.0rc0"),
+        ("0.36.0", "0.36.1"),
+        ("0.36.0rc0", "0.36.0rc1"),
+    ],
 )
 def test_git_version_source(
     version_source: _SetupModule, release_tag: str | None, next_release: str
@@ -263,7 +268,11 @@ def test_git_version_source(
 
 
 def test_repeated_version_generation_does_not_leak_override(version_source: _SetupModule) -> None:
-    for device, expected in [("cpu", "0.34.0+cpu"), ("npu", "0.34.0+npu"), ("cuda", "0.34.0")]:
+    for device, expected in [
+        ("cpu", "0.36.0rc0+cpu"),
+        ("npu", "0.36.0rc0+npu"),
+        ("cuda", "0.36.0rc0"),
+    ]:
         version_source._cached_device = device
         _assert_version(version_source, expected)
 
@@ -370,6 +379,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     [
         ("cuda", "cuda"),
         ("npu", "npu"),
+        ("npu", None),
         ("mlu", "mlu"),
         ("mlu", None),
         ("mlu", "cuda"),
@@ -467,11 +477,13 @@ def test_sdist_wheel_metadata(
     assert direct == unconditional_specifiers(expected_requirements)
     if wheel_device == "mlu":
         assert direct["pandas"] == {"==2.3.3"}
+    if wheel_device in {"cuda", "npu"}:
+        assert direct["vllm"] == {"==0.36.0rc0"}
+    else:
         assert "vllm" not in direct
     if wheel_device == "npu":
-        assert direct["vllm"] == {"==0.34.0"}
-        assert direct["torch"] == {"==2.10.0"}
-        assert direct["torch-npu"] == {"==2.10.0.post7"}
+        assert direct["torch"] == {"==2.14.0"}
+        assert direct["torch-npu"] == {"==2.14.0"}
         assert "vllm-ascend" not in direct and "triton-ascend" not in direct
     if wheel_device == "musa":
         assert direct["numpy"] == {"<2"}
@@ -479,15 +491,17 @@ def test_sdist_wheel_metadata(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("unexpected_vllm", [False, True])  # type: ignore[misc]
-def test_wheel_smoke_for_implicit_mlu_sdist(
-    monkeypatch: pytest.MonkeyPatch, package_source: Path, unexpected_vllm: bool
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
+)
+def test_wheel_smoke_for_implicit_sdist(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vllm: bool
 ) -> None:
     source = package_source
     monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
     monkeypatch.setenv("PIP_NO_INDEX", "1")
     (source / "PKG-INFO").write_text(
-        f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+mlu\n"
+        f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+{device}\n"
     )
     if unexpected_vllm:
         with (source / "requirements/mlu.txt").open("a", encoding="utf-8") as requirements:
@@ -508,10 +522,9 @@ def test_wheel_smoke_for_implicit_mlu_sdist(
         'build_sdist("dist"); build_wheel("dist")\'\n'
     )
     # Each metadata lane must exclude the parent conftest and run its own tests.
-    metadata_files = [
-        source / "tests/packaging/test_install_metadata.py",
-        source / "tests/mlu/packaging/test_mlu_wheel_requirements.py",
-    ]
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    if device == "mlu":
+        metadata_files.append(source / "tests/mlu/packaging/test_mlu_wheel_requirements.py")
     for path in metadata_files:
         path.parent.mkdir(parents=True)
         path.write_text(

@@ -157,9 +157,6 @@ if target in {"cuda", "npu"}:
     if requirements.get("vllm") != {pin.removeprefix("vllm")}:
         raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
 if target == "npu":
-    for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
-        if requirements.get(name) != {pin}:
-            raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
     if "vllm-ascend" in requirements or "triton-ascend" in requirements:
         raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
     if not any(ep.group == "vllm.platform_plugins" and ep.name == "vllm_gr_ascend"
@@ -172,8 +169,9 @@ if target == "mlu":
     for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
         if name in requirements:
             raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
+if target in {"mlu", "npu"}:
     load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
-    target_requirements = load_requirements(source_dir / "requirements/mlu.txt")
+    target_requirements = load_requirements(source_dir / f"requirements/{target}.txt")
     try:
         wheel_checks["check_exact_pins"](target_requirements, requirements)
     except ValueError as error:

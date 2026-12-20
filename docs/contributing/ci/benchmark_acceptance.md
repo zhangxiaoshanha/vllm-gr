@@ -133,8 +133,14 @@ combined `result_*.json` and the candidate. The test compares the first run with
 `V1_PERF_BASELINE_FILE`. Each batch size's mean, p50 and p90 latency must be
 within +3% of the reference.
 Equality passes; a latency decrease does not fail the gate. CV is diagnostic only.
-The GPU model (`runtime.device`), benchmark settings, benchmark driver digest,
+The GPU model (`runtime.device`), benchmark settings, offline timing protocol,
 prompt token IDs and normalized constraint workload must match the reference.
+The offline protocol `beam-compact-decode-sync-v1` times compact Beam search,
+token and score materialization, text decoding and accelerator synchronization.
+Change the protocol and recalibrate when the timed work or boundaries change.
+Driver SHA256 values remain mandatory provenance. A/B runs and measurements
+within a calibration must use identical drivers. Untagged recordings require
+the same driver digest except for the reviewed original L4 calibration.
 `reference.hardware` retains the recorded `gpu.csv` text, including the NVIDIA
 driver version, as provenance for the accepted measurements. A later driver
 update on the same GPU model keeps the existing calibration.
@@ -311,8 +317,8 @@ never writes to that path. The previous vendor-runner profile was removed, so
 this change includes no native hardware calibration result; run the NPU Ready
 job in a fresh output directory to produce the first native candidate. The
 committed baseline records the combined driver SHA256 in
-`settings.benchmark_driver_sha256`, and the host tests verify it against the
-current driver files. Later candidates record Buildkite build, job and
+`settings.benchmark_driver_sha256`. Host tests check that the NPU measurement
+records both drivers and preserves the shared workload and timing protocol. Later candidates record Buildkite build, job and
 artifact provenance in `source.calibration_runs`. A different device,
 including Ascend910B3, requires its own measurements. For multiple devices,
 keep each reviewed candidate under its exact `runtime.device` key in
@@ -328,7 +334,7 @@ The CUDA runner evaluates OneRec-1.7B with ModelRunner V2, batch size 4,
 beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
 
-The historical calibration used vLLM 0.30 ModelRunner V1. The 0.34 gate
+The historical calibration used vLLM 0.30 ModelRunner V1. The current gate
 uses the same five tasks and fixed inputs and checks actual native
 ModelRunner V2 FULL replay for every batch of four.
 

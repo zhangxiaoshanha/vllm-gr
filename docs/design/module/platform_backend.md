@@ -84,6 +84,9 @@ platform class before loading the GR MLU platform.
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
+| `requested_decode_mode(gr)` | Return the explicit mode to verify during worker readiness, or `None` for automatic selection. |
+| `supports_online_trie_reload` | Allow replacement only for the platform's canonical constraint backend. |
+| `collect_attention_by_kind(runner)` | Report initialized backend names by KV kind. MLU, MUSA and the external Ascend provider read a single spec per attention group. Native Ascend and CUDA use per-layer specs. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 
 The canonical loader resolves `auto` through the active GR platform. CUDA
@@ -131,7 +134,7 @@ and the portable admission checks used by frontends and EngineCore.
 [platforms/npu/gr_platform.py](../../../vllm_gr/platforms/npu/gr_platform.py)
 validates Ascend requests and supplies the local KV geometry.
 
-Both workers use the native 0.34 `_make_model_runner()` factory after device
+Both workers use the native 0.36.0rc0 `_make_model_runner()` factory after device
 initialization. CUDA constructs `CudaGRModelRunnerV2` for GR. vLLM 0.34.0
 removed Model Runner V1, so the Worker does not select a runner. The retired
 `VLLM_USE_V2_MODEL_RUNNER` variable fails native environment validation with
@@ -139,6 +142,15 @@ any value other than `1`, and `1` only logs a warning that it is redundant.
 [AscendWorker](../../../vllm_gr/platforms/npu/worker.py) initializes the NPU
 and constructs [AscendModelRunner](../../../vllm_gr/platforms/npu/model_runner.py).
 It owns the native KV budget and asks the runner to capture the serving graphs.
+The separate external `platforms/ascend` provider checks its legacy vLLM 0.34.0
+and vllm-ascend 0.34.0rc1 pair. It cannot use the native 0.36.0rc0 KV API.
+
+Before loading weights, [model features](../../../vllm_gr/models/__init__.py)
+select precision defaults and compatible operators. After loading, use
+`projection_capabilities(model)` to check the actual logits implementation.
+An unknown or overridden implementation keeps its own `compute_logits`.
+Backends still validate the tensor layout, precision, parallelism and graph
+constraints for each optimization.
 
 <a id="mlu-beam-profile"></a>
 

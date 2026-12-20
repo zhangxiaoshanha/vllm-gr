@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host contract tests using real vLLM 0.34 schedule and output records."""
+"""Host contract tests using real vLLM schedule and output records."""
 
 from __future__ import annotations
 
@@ -520,7 +520,7 @@ def test_trie_native_eager_dispatch(
         DeploymentOptions,
     )
     from vllm_gr.constraints.artifact import build_trie_artifact
-    from vllm_gr.v1.engine.beam_admission import validate_gr_generation_budget
+    from vllm_gr.v1.beam.admission import validate_gr_generation_budget
 
     digest = "sha256:" + "b" * 64
     paths: list[list[tuple[int, ...]]] = [
@@ -1280,7 +1280,9 @@ def test_check_env_accepts_native_npu(
     monkeypatch.setattr(vllm.triton_utils.importing, "HAS_TRITON", True)
     monkeypatch.setattr("importlib.metadata.version", lambda name: SUPPORTED_TRITON_ASCEND_VERSION)
     CheckEnvSubcommand.cmd(Namespace(npu=True))
-    assert "platform: ascend" in capsys.readouterr().out
+    report = capsys.readouterr().out
+    assert "platform: ascend" in report
+    assert "triton-torch-cxx20.patch" in report
     with monkeypatch.context() as patch:
         patch.setattr("importlib.metadata.version", lambda name: "3.2.1")
         with pytest.raises(RuntimeError, match="Unsupported triton-ascend version"):
@@ -1302,3 +1304,30 @@ def test_check_env_accepts_native_npu(
     monkeypatch.setattr(vllm.platforms, "current_platform", legacy())
     with pytest.raises(RuntimeError, match="native Ascend"):
         CheckEnvSubcommand.cmd(Namespace(npu=True))
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_mixed_legacy_beam_data_rejected_before_dispatch(native: SimpleNamespace) -> None:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+    backend = _LeaseTestBackend("old")
+    wrapper = VersionedConstraintTable(backend, loader=lambda _: backend, retention_seconds=0)
+    runner = _lease_test_runner(native, wrapper)
+    execution = runner.beam_execution
+    frames = _lease_test_frames(native, ("old-batch", "old-member"), 1)
+    try:
+        for index, frame in enumerate(frames[:2]):
+            frame.beam_data = {"legacy": {}}
+            previous = execution.previous
+            with pytest.raises(ValueError, match="cannot mix ordinary or legacy Beam"):
+                execution.execute(frame)
+            assert execution.pending is None and execution.previous is previous
+            assert backend.projected == list(range(index))
+            if index == 0:
+                assert execution.session is None
+                frame.beam_data = {}
+                runner.execute_model(frame)
+                runner.sample_tokens(None)
+    finally:
+        execution.close()
+        wrapper.close()

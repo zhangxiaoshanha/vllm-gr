@@ -15,8 +15,10 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import wraps
 from importlib import metadata
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 import torch
@@ -45,6 +47,32 @@ COMPILER_OPTIONS = {
     "super_kernel_optimize": False,
 }
 SUPER_KERNEL_OPTIONS = {"dcci_after_kernel_end": [".*"]}
+
+
+_construction_lock = RLock()
+
+
+@contextmanager
+def jit_model_construction(compilation_config):
+    """Disable whole-model artifacts before rc0 creates the backend and Dynamo callable."""
+    from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+
+    # The decorator writes the per-module flag immediately before invoking this
+    # initializer. Overriding the class default or changing it after load is too late.
+    with _construction_lock:
+        original = TorchCompileWithNoGuardsWrapper.__init__
+
+        @wraps(original)
+        def init(module, *args, **kwargs):
+            if getattr(module, "compilation_config", None) is compilation_config:
+                module._allow_aot_compile = False
+            original(module, *args, **kwargs)
+
+        TorchCompileWithNoGuardsWrapper.__init__ = init
+        try:
+            yield
+        finally:
+            TorchCompileWithNoGuardsWrapper.__init__ = original
 
 
 def compiler_options(vllm_config):

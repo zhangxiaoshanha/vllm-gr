@@ -9,6 +9,11 @@ from typing import TYPE_CHECKING
 
 from vllm_ascend.platform import NPUPlatform
 
+from vllm_gr.platforms.attention import (
+    collect_legacy_attention_by_kind,
+    requested_ascend_decode_mode,
+)
+
 from ..interface import GRPlatform
 from . import ASCEND_KV_BLOCK_SIZE
 
@@ -31,6 +36,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
+    requested_decode_mode = staticmethod(requested_ascend_decode_mode)
+
+    collect_attention_by_kind = staticmethod(collect_legacy_attention_by_kind)
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.npu.worker.AscendGRWorker"

@@ -20,7 +20,6 @@ from vllm.v1.engine import (
     FinishReason,
 )
 
-from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -47,12 +46,6 @@ def validate_gr_batch_queue(engine: Any) -> None:
         raise RuntimeError(
             f"EngineCore batch queue capacity {capacity} is smaller than batch_queue_size {size}"
         )
-
-
-def loaded_constraint_trie_count(worker: Any) -> int:
-    """Read the validated, live table once through the executor startup RPC."""
-    backend = current_backend(getattr(worker.model_runner, "constraint_backend", None))
-    return backend.info.table_metadata.trie_count if backend is not None else 1
 
 
 def is_gr_session_retired(self: Any, session_id: str) -> bool:
@@ -139,10 +132,8 @@ def _admit_gr_session(self, batch_request) -> None:
     try:
         from vllm_gr.config.execution import validate_gr_execution_config
         from vllm_gr.platforms.errors import GRDeviceRequestError
-        from vllm_gr.v1.engine.beam_admission import (
-            validate_gr_device_config,
-            validate_gr_request,
-        )
+        from vllm_gr.v1.beam.admission import validate_gr_device_config
+        from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
         validate_gr_request(
             batch_request,

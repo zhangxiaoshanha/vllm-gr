@@ -36,7 +36,10 @@ class _Core:
         if not hasattr(native_engine, "PrefixHashConfig"):
             pytest.skip("native frontend prompt hashing is unavailable")
         self.vllm_config = SimpleNamespace(
-            cache_config=SimpleNamespace(enable_prefix_caching=True), watermark_config=None
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+            lora_config=None,
+            watermark_config=None,
+            aux_output_config=SimpleNamespace(object_key_prefix=None),
         )
         self.prefix_hash_config = native_engine.PrefixHashConfig("sha256", _BLOCK, _SEED)
         self.mm_receiver_cache = None

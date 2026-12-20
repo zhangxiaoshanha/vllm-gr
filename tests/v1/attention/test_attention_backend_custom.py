@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 import torch
 
-from tests.helpers.gr_config import test_platform
+from tests.helpers.gr_config import attention_test_config, test_platform
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
@@ -51,7 +51,7 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
 
     def _make_fake_config(self, backend=None, marker=None):
         """Build a lightweight VllmConfig-like object for mocking."""
-        from vllm.config import AttentionConfig, VllmConfig
+        from vllm.config import AttentionConfig
 
         attention_config = AttentionConfig()
         if backend is not None:
@@ -59,10 +59,9 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
         elif backend is None:
             attention_config.backend = None
 
-        config = VllmConfig(attention_config=attention_config)
+        config = attention_test_config(attention_config=attention_config)
         # Model execution is mocked; retain the GR runtime contract on CPU hosts.
         config.scheduler_config.async_scheduling = True
-        config.scheduler_config.enable_chunked_prefill = False
         config.scheduler_config.long_prefill_token_threshold = 0
         if marker is not None:
             config.additional_config["vllm_gr"] = {
@@ -233,13 +232,13 @@ class TestCustomBackendMarkerSerialization(unittest.TestCase):
 
     def test_marker_survives_pickle(self):
         """Pickle preserves both backend=CUSTOM and the marker."""
-        from vllm.config import AttentionConfig, VllmConfig
+        from vllm.config import AttentionConfig
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         from vllm_gr.config import GRAttentionBackend, GRConfig
         from vllm_gr.config.parser import parse_gr_config
 
-        config = VllmConfig(attention_config=AttentionConfig())
+        config = attention_test_config(attention_config=AttentionConfig())
         config.attention_config.backend = AttentionBackendEnum.CUSTOM
         GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
 
@@ -335,7 +334,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         argument alone cannot tell a GR engine from an ordinary one. GR
         validates its selected class without registering it in the shared slot.
         """
-        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.config import set_current_vllm_config
         from vllm.platforms import cuda as vllm_cuda
         from vllm.platforms.interface import DeviceCapability
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -346,10 +345,10 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         from vllm_gr.v1.attention.backends import beam_attn_gpu
 
         geometry = AttentionSelectorConfig(64, torch.float16, "auto", 16)
-        beam_config = VllmConfig()
+        beam_config = attention_test_config()
         GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
         # An ordinary engine that uses the native CUSTOM slot.
-        native_custom = VllmConfig()
+        native_custom = attention_test_config()
         native_custom.attention_config.backend = AttentionBackendEnum.CUSTOM
 
         with (
@@ -381,10 +380,10 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
     def test_backend_accepts_native_kv_specs(self):
         import torch
         from vllm.v1.attention.backend import MultipleOf
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
 
         for block_size in (16, 64):
-            spec = FullAttentionSpec(
+            spec = AttentionSpec(
                 block_size=block_size, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
             )
             assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes(spec) == [

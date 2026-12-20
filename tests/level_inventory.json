@@ -2134,7 +2134,7 @@
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_small_buckets_opt_in": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_standard": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_multi_req_graph_buffers": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_gates_allow_prefill_graph": "l1",
+    "tests/v1/worker/test_prefill_graph_runner.py::test_prefill_phase_uses_batch_metadata": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_opt_in_graded_b4_prefill_graph_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_bucket_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_dispatcher": "l1",

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -90,12 +90,14 @@ class AscendModelRunner:
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        from vllm.config import CompilationMode
         from vllm.model_executor.model_loader import get_model_loader
         from vllm.model_executor.model_loader.utils import process_weights_after_loading
         from vllm.utils.mem_utils import DeviceMemoryProfiler
         from vllm.utils.torch_utils import set_default_torch_dtype
 
         from .ops import register_model_ops
+        from .platform import AscendPlatform
 
         self._weights_valid = False
         self._validate_model()
@@ -116,14 +118,21 @@ class AscendModelRunner:
         loader = get_model_loader(load_config)
         context = self.vllm_config.compilation_config.static_forward_context
         existing_names = set(context)
-        # vLLM 0.34's generic accelerator allocator is not registered by TorchNPU 2.10.
-        # Keep native model creation, checkpoint loading and weight post-processing.
+        # Release temporary storage through the NPU allocator between loading phases.
         try:
             with (
                 DeviceMemoryProfiler(self.device) as profile,
                 set_default_torch_dtype(model_config.dtype),
             ):
-                with target_device:
+                with target_device, ExitStack() as construction:
+                    compilation = self.vllm_config.compilation_config
+                    if (
+                        compilation.mode == CompilationMode.VLLM_COMPILE
+                        and compilation.backend == AscendPlatform.get_compile_backend()
+                    ):
+                        from .compilation import jit_model_construction
+
+                        construction.enter_context(jit_model_construction(compilation))
                     model = loader.create_model(
                         vllm_config=self.vllm_config, model_config=model_config
                     )
@@ -257,7 +266,7 @@ class AscendModelRunner:
     def graph_reserved_bytes(self):
         if self.graph_manager is None:
             return 0
-        return self.graph_manager.reserved_bytes(self.get_kv_cache_spec())
+        return self.graph_manager.reserved_bytes(self.get_kv_cache_layer_configs())
 
     def graph_status(self):
         if self.graph_manager is None:
@@ -340,8 +349,7 @@ class AscendModelRunner:
         if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None:
             return self.retire_gr_stage(scheduler_output)
         if getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
-            # The native 0.34 input schema differs from the shared 0.30
-            # worker_input copy contract. This runner owns native input state.
+            # This runner owns native input state.
             if self._gr_pending_stage_sample is not False:
                 raise RuntimeError("GR sampling must consume the preceding stage")
             try:
@@ -404,16 +412,20 @@ class AscendModelRunner:
             raise RuntimeError("The Ascend model is not loaded")
         return self.model
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         from vllm.config import get_layers_from_vllm_config
         from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+        from vllm.v1.worker.utils import customize_layer_config
 
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
-        return {
-            name: spec
-            for name, layer in layers.items()
-            if (spec := layer.get_kv_cache_spec(self.vllm_config)) is not None
-        }
+        configs = {}
+        for name, layer in layers.items():
+            if layer.kv_sharing_target_layer_name:
+                continue
+            config = layer.get_kv_cache_config(self.vllm_config)
+            if config is not None:
+                configs[name] = customize_layer_config(layer.get_attn_backend(), config, name)
+        return configs
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
@@ -438,7 +450,9 @@ class AscendModelRunner:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
-        names = self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_spec()
+        names = (
+            self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_layer_configs()
+        )
         attn_metadata = dict.fromkeys(names, metadata)
         slot_mapping = (
             dict.fromkeys(names, metadata.slot_mapping) if metadata.slot_mapping is not None else {}

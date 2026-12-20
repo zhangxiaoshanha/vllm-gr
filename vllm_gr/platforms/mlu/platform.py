@@ -18,6 +18,7 @@ from vllm_gr.config import (
 )
 from vllm_gr.config.models import GRConfig, runtime_constraint_table
 from vllm_gr.logger import init_logger
+from vllm_gr.platforms.attention import collect_legacy_attention_by_kind
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform, _building_gr_attention_engine
 from vllm_gr.platforms.mlu.profile import MLU_BEAM_STEPS, MLU_BEAM_WIDTH
@@ -44,6 +45,8 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     )
     default_worker_decision = True
     enable_sliced_logits_patch = False
+
+    collect_attention_by_kind = staticmethod(collect_legacy_attention_by_kind)
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.mlu.worker.MLUGRWorker"

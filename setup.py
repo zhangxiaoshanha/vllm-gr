@@ -20,7 +20,7 @@ from packaging.version import Version
 logger = logging.getLogger("vllm_gr.setup")
 
 _VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
-VLLM_GR_BASE_VERSION = "0.34.0"
+VLLM_GR_BASE_VERSION = "0.36.0rc0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
 
@@ -129,11 +129,11 @@ def get_vllm_gr_version() -> str:
     Get the vllm-gr version with optional device-specific suffix.
 
     Version format examples:
-        - 0.34.0 (cuda, no suffix)
-        - 0.34.0+npu
-        - 0.34.0+cpu
-        - 0.34.0+musa
-        - 0.34.0+mlu
+        - <version> (cuda, no suffix)
+        - <version>+npu
+        - <version>+cpu
+        - <version>+musa
+        - <version>+mlu
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely

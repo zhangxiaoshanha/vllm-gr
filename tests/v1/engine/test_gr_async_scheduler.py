@@ -15,7 +15,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 from vllm.v1.engine import (
     EngineCoreOutput,
@@ -32,6 +32,7 @@ from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
+    BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
 )
@@ -112,6 +113,7 @@ def _scheduler() -> SimpleNamespace:
         cache_config=SimpleNamespace(block_size=16),
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=4096),
         requests={"session-0": native_request},
+        policy=SchedulingPolicy.FCFS,
         waiting=FCFSRequestQueue(),
         kv_holding_waiting=FCFSRequestQueue(),
         async_kv_waiting=FCFSRequestQueue(),
@@ -1091,9 +1093,50 @@ def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
     assert sent[0][1] is request
 
 
+def _ranked_batch(first: int | None, second: int) -> BeamBatchRequest:
+    batch = make_batch_request()
+    item = make_batch_request(request_id="member-1").items[0]
+    batch.items[0].request.data_parallel_rank = first
+    item.request.data_parallel_rank = second
+    return msgspec.structs.replace(
+        batch, items=(batch.items[0], msgspec.structs.replace(item, item_index=1))
+    )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("first", [None, 1])
+def test_dp_submit_rejects_mixed_ranks_before_routing(first: int | None) -> None:
+    from vllm_gr.v1.engine.beam_admission import validate_gr_request
+    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
+
+    batch = _ranked_batch(first, 0)
+    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
+        with pytest.raises(ValueError, match="data_parallel_rank"):
+            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="data_parallel_rank"):
+        validate_gr_request(batch)
+    with pytest.raises(ValueError, match="data_parallel_rank"):
+        asyncio.run(submit_gr_session_to_core_async(SimpleNamespace(), batch))
+
+
+@pytest.mark.l1
+def test_empty_batch_rejected_before_registration() -> None:
+    from vllm_gr.v1.engine.beam_session_client import (
+        submit_gr_session_async,
+        submit_gr_session_sync,
+    )
+
+    batch = msgspec.structs.replace(make_batch_request(), items=())
+    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
+        with pytest.raises(ValueError, match="must not be empty"):
+            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="must not be empty"):
+        asyncio.run(submit_gr_session_async(SimpleNamespace(), batch))
+
+
 def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
     register_engine_core_request_types()
-    request = make_batch_request()
+    request = _ranked_batch(0, 0)
     events: list[tuple[Any, ...]] = []
 
     async def send_input(request_type: Any, payload: Any, engine: Any) -> None:
@@ -1102,6 +1145,11 @@ def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
     async def send_first_request(payload: Any) -> None:
         events.append(("first", payload))
 
+    def route(native_request: Any) -> bytes:
+        assert native_request is request.items[0].request
+        assert native_request.data_parallel_rank == 0
+        return b"engine-0"
+
     client = SimpleNamespace(
         client_index=2,
         current_wave=7,
@@ -1109,7 +1157,7 @@ def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
         first_req_send_socket=SimpleNamespace(send=send_first_request),
         _ensure_stats_update_task=lambda: events.append(("stats",)),
         _ensure_output_queue_task=lambda: events.append(("output",)),
-        get_core_engine_for_request=lambda native_request: b"engine-1",
+        get_core_engine_for_request=route,
         _send_input=send_input,
     )
 
@@ -1118,7 +1166,9 @@ def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
     assert events[0] == ("stats",)
     assert events[1][0] == "first"
     assert events[2][0] == "send"
-    assert events[3] == ("output",)
+    assert events[2][2] is request
+    assert events[2][3] == b"engine-0"
+    assert events[3:] == [("output",)]
     assert request.items[0].request.client_index == 2
     assert request.items[0].request.current_wave == 7
 

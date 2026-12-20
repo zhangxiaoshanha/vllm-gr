@@ -657,9 +657,7 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner = runtime()
     owner.metadata = None
     owner.worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer"], kv_cache_spec=SimpleNamespace(block_size=16))
-        ]
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer"], block_size=16)]
     )
     owner.worker.parallel_config = SimpleNamespace()
     owner.worker.model_config = SimpleNamespace(
@@ -683,6 +681,8 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     assert owner.metadata.prefix_block_table.data_ptr() == old.prefix_block_table.data_ptr()
     assert owner.metadata.prefix_seqlens_kv_device.tolist() == [8]
     assert owner.metadata.prefix_block_table.tolist() == [[2, 0, 0, 0]]
+    assert owner.slot_mappings["layer"] is owner.slots
+    assert owner.attention["layer"] is owner.metadata
     assert owner.metadata.suffix_seqlens_kv_cpu == [2] * 4
     assert old.suffix_seqlens_kv_cpu == [1] * 4
     assert owner.metadata.num_reqs == 1

@@ -68,9 +68,8 @@ existing pickle and regex checks keep their own scope. Tests, examples and
 download tools can prepare datasets without these library restrictions.
 
 - Use `pybase64` for fast encoding and decoding in the runtime.
-- Use `vllm.tilelang_utils` for platform-specific TileLang loading. On CUDA,
-  vLLM 0.34.0 imports TileLang when the helper is imported. Keep that import
-  in the code path that needs TileLang.
+- Use `vllm.tilelang_utils` for platform-specific TileLang loading. Keep the
+  import in the code path that needs TileLang.
 - Use `vllm.triton_utils` in shared modules. Direct Triton imports are
   confined to `ops/cuda/` and the individual kernels listed in
   [the hook](../../tools/pre_commit/check_runtime_imports.py). These kernels

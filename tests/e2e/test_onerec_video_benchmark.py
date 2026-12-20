@@ -117,6 +117,11 @@ def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[
         model,
         "--attention-config",
         '{"backend":"CUSTOM"}',
+        *(
+            ["--compilation-config", '{"ir_enable_torch_wrap":false}']
+            if gr_overrides["constraint_table"]["backend"] == "cuda"
+            else []
+        ),
         "--gr-config",
         json.dumps(gr_overrides),
         "--async-scheduling",

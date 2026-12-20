@@ -80,6 +80,30 @@ def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
     return platform.get_beam_limits(config)
 
 
+def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
+    """Fix constrained SID length to table depth; otherwise bound it by capacity."""
+    table = runtime_constraint_table(gr_config)
+    if table is not None and table.enabled and max_tokens != gr_config.constraint_depth:
+        raise ValueError(
+            f"effective generation length {max_tokens} must equal {table.format} depth "
+            f"({gr_config.constraint_depth})"
+        )
+    if max_tokens > gr_config.beam_max_decode_steps:
+        raise ValueError(
+            f"Decode steps {max_tokens} exceed runtime limit {gr_config.beam_max_decode_steps}"
+        )
+
+
+def validate_gr_batch_size(gr_config: GRConfig, count: int) -> None:
+    """Apply the engine's exact prompt counts on every backend, even with graphs off."""
+    sizes = gr_config.deployment.beam_batch_sizes
+    if count not in sizes:
+        raise ValueError(
+            f"Beam batch size {count} is not in gr.beam_batch_sizes={list(sizes)}. "
+            "List every required prompt count explicitly at startup."
+        )
+
+
 def decode_budget_error(
     limits: BeamLimits,
     *,

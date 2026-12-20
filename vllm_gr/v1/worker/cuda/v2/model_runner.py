@@ -39,11 +39,12 @@ class CudaGRModelRunnerV2(GPUModelRunner):
             make_load_model_with_beam_postprocess_workspace(GPUModelRunner.load_model),
             max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
             prepare_backend=gr._warmup_constraint_backend,
+            before_publish=gr.prewarm_replacement,
         ),
-        close_runtime=resources.close_v2_runtime,
+        close_runtime=resources.close_v2_model_runtime,
     )
     shutdown = make_shutdown_with_constraint_backend(
-        GPUModelRunner.shutdown, close_runtime=resources.close_v2_runtime
+        GPUModelRunner.shutdown, close_runtime=resources.close_v2_model_runtime
     )
     execute_gr_stage = partialmethod(execute_cuda_stage, hooks_type=CudaStageHooksV2)
     retire_gr_stage = execute_gr_retirement

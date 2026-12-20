@@ -243,6 +243,9 @@ Save the same mapping as YAML for other applications. On native Ascend,
 ```yaml
 attention-config:
   backend: CUSTOM
+# CUDA OneRec only. Omit this block on Ascend.
+compilation-config:
+  ir_enable_torch_wrap: false
 gr:
   beam_graph_enabled: true
   worker_decision: true

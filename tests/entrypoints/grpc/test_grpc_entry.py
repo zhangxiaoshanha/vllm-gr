@@ -60,12 +60,23 @@ def message(index: int = 0, *, binary: bool = True) -> Any:
     return value
 
 
+def _trie_config(device: str) -> SimpleNamespace:
+    config = SimpleNamespace(
+        device_config=SimpleNamespace(device=device),
+        additional_config={"vllm_gr": {"gr": {"beam_width": [2] * 3, "candidate_width": [2] * 3}}},
+    )
+    publish_test_limits(config, device)
+    return config
+
+
 def engine() -> SimpleNamespace:
     vllm_config = SimpleNamespace()
     publish_test_limits(vllm_config, "cuda")
     return SimpleNamespace(
         vllm_config=vllm_config,
-        model_config=SimpleNamespace(max_model_len=8192, get_vocab_size=lambda: 128),
+        model_config=SimpleNamespace(
+            max_model_len=8192, get_vocab_size=lambda: 128, is_multimodal_model=False
+        ),
         input_processor=SimpleNamespace(
             tokenizer=SimpleNamespace(max_token_id=127, truncation_side="left")
         ),
@@ -179,11 +190,15 @@ def test_full_request_to_numpy_batch(binary: bool) -> None:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("binary", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,table_format,trie_id",
-    [("cuda", "constraint_table_v1", 0), ("npu", "constraint_table_v2", 1)],
+    "backend,table_format,trie_id,depth",
+    [
+        ("cuda", "constraint_table_v1", 0, 3),
+        ("npu", "constraint_table_v2", 1, 3),
+        ("npu", "constraint_trie_v1", 1, 4),
+    ],
 )
 def test_constrained_length_is_checked_before_grpc_token_decoding(
-    binary: bool, backend: str, table_format: str, trie_id: int
+    binary: bool, backend: str, table_format: str, trie_id: int, depth: int
 ) -> None:
     from tests.entrypoints.beam_search.test_beam_search_input_processor import (
         _canonical_gr_config,
@@ -191,6 +206,8 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
 
     config = _canonical_gr_config(backend=backend)
     config["gr"]["constraint_table"]["format"] = table_format
+    config["gr"]["beam_width"] = [2] * depth
+    config["gr"]["candidate_width"] = [2] * depth
     config["gr"]["max_decode_steps"] = 7
     runtime = engine()
     runtime.vllm_config = SimpleNamespace(
@@ -202,7 +219,7 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
     servicer.decode_tokens = decode
     request = message(binary=binary)
     request.trie_id = trie_id
-    for length in (1, 2, 4, 7):
+    for length in sorted({1, 2, depth - 1, depth + 1, 7}):
         request.sampling_params.max_tokens = length
         with pytest.raises(
             ValueError,
@@ -210,9 +227,9 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
         ):
             servicer.build_batch([request])
         decode.assert_not_called()
-    request.sampling_params.max_tokens = 3
+    request.sampling_params.max_tokens = depth
     batch, _ = servicer.build_batch([request])
-    assert batch.beam_params.max_tokens == 3
+    assert batch.beam_params.max_tokens == depth
     assert batch.items[0].trie_id == trie_id
     decode.assert_called_once()
 
@@ -232,8 +249,7 @@ def test_per_input_trie_selector_wire_and_batch_mapping(binary: bool, trie_id: i
 @pytest.mark.parametrize("trie_id", [0, 1])  # type: ignore[misc]
 def test_npu_trie_selector_matches_http_validation(trie_id: int) -> None:
     backend = engine()
-    backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device="npu:0"))
-    publish_test_limits(backend.vllm_config, "npu:0")
+    backend.vllm_config = _trie_config("npu:0")
     request = message()
     request.trie_id = trie_id
     servicer = BeamVllmEngineServicer(backend, 0.0)
@@ -310,8 +326,9 @@ def test_beam_options_map_to_execution_and_output_contracts(result_width: int | 
     [
         (63, 127, True),
         (63, 128, False),
-        (255, 255, True),
-        (255, 256, False),
+        (255, 127, True),
+        (255, 128, False),
+        (255, 255, False),
         (None, 127, True),
         (None, 128, False),
     ],
@@ -450,6 +467,34 @@ def test_dynamic_beam_default_result_width_over_grpc() -> None:
                 await stub.GenerateBatch(pb.BatchGenerateRequest(requests=[request]), timeout=5)
             assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert len(submitted) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("binary", [False, True])  # type: ignore[misc]
+def test_invalid_token_rejects_entire_batch_before_submission(binary: bool) -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            backend.input_processor.tokenizer.max_token_id = 255
+            batch = pb.BatchGenerateRequest(requests=[message(0), message(1, binary=binary)])
+            tokens = batch.requests[1].tokenized
+            if binary:
+                tokens.input_ids_i64_le = np.array([128], dtype="<i8").tobytes()
+            else:
+                tokens.input_ids[0] = 128
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await stub.GenerateBatch(batch, timeout=5)
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "vocabulary" in caught.value.details()
+            assert not submitted and not servicer._beam_tasks
+
+            if binary:
+                tokens.input_ids_i64_le = np.array([127], dtype="<i8").tobytes()
+            else:
+                tokens.input_ids[0] = 127
+            response = await stub.GenerateBatch(batch, timeout=5)
+            assert len(response.items) == 2 and len(submitted) == 1
 
     asyncio.run(run())
 
@@ -674,8 +719,7 @@ async def connection() -> AsyncIterator[tuple[Any, SimpleNamespace, list[Any], A
 def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> None:
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
-            backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
-            publish_test_limits(backend.vllm_config, device)
+            backend.vllm_config = _trie_config(device)
             if method == "Generate":
                 request = message(binary=binary)
                 request.trie_id = 1
@@ -713,8 +757,7 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
-            backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
-            publish_test_limits(backend.vllm_config, device)
+            backend.vllm_config = _trie_config(device)
             original_submit = backend.submit_gr_session
             core = SimpleNamespace(
                 _gr_trie_count=trie_count, input_queue=Queue(), vllm_config=backend.vllm_config
@@ -789,7 +832,6 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             if output.req_ids:
                 tokens = output.sampled_token_ids[0]
                 output.req_ids = list(scheduled.num_scheduled_tokens)
-                output.req_id_to_index = {rid: i for i, rid in enumerate(output.req_ids)}
                 output.sampled_token_ids = [list(tokens) for _ in output.req_ids]
             for session_id, result in getattr(output, GR_BATCH_RESULT_ATTR, {}).items():
                 sequences = tuple(
@@ -812,7 +854,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
-            backend.output_processor = OutputProcessor(None, log_stats=False)
+            backend.output_processor = OutputProcessor(None, collect_stats=False)
             backend._run_output_handler = lambda: None
             delivered = []
 

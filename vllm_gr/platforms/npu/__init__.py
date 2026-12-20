@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Native vLLM platform plugin for the independent Ascend backend."""
+"""Native Ascend backend owned by vLLM-GR, independent of vllm-ascend.
+
+For the external vllm-ascend provider, see vllm_gr.platforms.ascend.
+"""
 
 from __future__ import annotations
 

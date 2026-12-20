@@ -146,11 +146,33 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
 
+## OneRec on CUDA
+
+For compiled BF16 OneRec on CUDA, use native RoPE with IR wrapping disabled
+to stabilize Beam candidate ordering. Set this native option at the top
+level of the OneRec deployment YAML, alongside `gr`:
+
+```yaml
+compilation-config:
+  ir_enable_torch_wrap: false
+```
+
+For Python, pass `compilation_config={"ir_enable_torch_wrap": False}` to
+`GRLLM`. For HTTP or gRPC, pass
+`--compilation-config '{"ir_enable_torch_wrap":false}'` to `vllm serve`
+or use the generated [OneRec YAML](../../examples/online_serving/catalog/README.md).
+Merge this field with any existing graph settings and rebuild cached AOT
+artifacts after changing it.
+
+This changes how the compiler traces all vLLM IR operations in this engine,
+including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
+inherit vLLM defaults unless they explicitly set this option.
+
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
 on CUDA and ROCm. On Ascend, set `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend` to
-select the native GR Worker and ModelRunner V2. vLLM 0.34.0 has removed Model
+select the native GR Worker and ModelRunner V2. vLLM 0.36.0rc0 does not support Model
 Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.

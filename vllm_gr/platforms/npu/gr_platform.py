@@ -17,6 +17,7 @@ from vllm_gr.config.models import (
     ConstraintBackendKind,
     runtime_constraint_table,
 )
+from vllm_gr.platforms.attention import requested_ascend_decode_mode
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
@@ -97,6 +98,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
+    requested_decode_mode = staticmethod(requested_ascend_decode_mode)
     supports_online_trie_reload = True
 
     def get_gr_worker_cls(self) -> str:
@@ -196,6 +198,10 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             raise RuntimeError("The active Triton installation lacks the Ascend backend")
         if not HAS_TRITON or backend.driver is None or not backend.driver.is_active():
             raise RuntimeError("Triton requires an active Ascend driver")
+        report["triton-torch-launcher"] = (
+            "Manual installs require docker/ascend/triton-torch-cxx20.patch "
+            "for Torch 2.14 headers (not checked)"
+        )
         return report
 
     def prepare_gr_engine(self) -> int:
@@ -203,7 +209,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         from .spawn_patch import apply_npu_spawn_patch
 
         # A zero request drain timeout still needs a process cleanup window.
-        # The vLLM 0.34 API server reads this override before joining EngineCore.
+        # The API server reads this override before joining EngineCore.
         key = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
         value = os.environ.get(key, "").strip() or "15"
         if not value.isdecimal():

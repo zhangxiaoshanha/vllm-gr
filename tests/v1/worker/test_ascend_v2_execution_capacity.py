@@ -889,7 +889,7 @@ def test_ascend_graph_plan_follows_active_sequence_limit(
     pytest.importorskip("vllm_ascend")
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_gr.ops import sliced_logits
+    from vllm_gr.models import qwen3
     from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
 
     gr = GRConfig(
@@ -912,7 +912,7 @@ def test_ascend_graph_plan_follows_active_sequence_limit(
         ),
     )
     gr.write_to_vllm_config(config)
-    monkeypatch.setattr(sliced_logits, "uses_direct_qwen_logits", lambda _: True)
+    monkeypatch.setattr(qwen3, "uses_native_qwen3_logits", lambda _: True)
     runner = SimpleNamespace(vllm_config=config, device=torch.device("cpu"), get_model=lambda: None)
     graph = AscendGraphManager(runner, gr, {"bsnd_capture_specs": "512,1;512,4"})
 
@@ -1029,44 +1029,6 @@ def test_weight_update_reuses_persistent_kv_and_recaptures(
     assert graph.profile_capture_count == 0
     lookup.assert_not_called()
     save.assert_not_called()
-
-
-def test_ascend_projection_keeps_model_compute_logits_overrides(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("vllm_ascend")
-    from vllm import config as vllm_config
-    from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
-
-    from vllm_gr.v1.worker.npu.v2 import stage_projection
-    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
-
-    class NormalizedModel(Qwen2ForCausalLM):  # type: ignore[misc]
-        def __init__(self) -> None:
-            torch.nn.Module.__init__(self)
-            self.lm_head = torch.nn.Identity()
-            self.logits_processor = SimpleNamespace(logits_as_input=False)
-
-        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            return torch.nn.functional.normalize(hidden_states)
-
-    model = NormalizedModel()
-    monkeypatch.setattr(
-        stage_projection,
-        "supported_projection_parts",
-        lambda _: (model.lm_head, model.logits_processor),
-    )
-    monkeypatch.setattr(vllm_config, "set_current_vllm_config", lambda _: nullcontext())
-    native = SimpleNamespace(
-        vllm_config=object(), device=torch.device("cpu"), get_model=lambda: model
-    )
-    runtime = AscendBeamRuntime(native, GRConfig())
-    hidden = torch.tensor([[3.0, 4.0]])
-    monkeypatch.setattr(runtime, "_forward_hidden", lambda *args, **kwargs: hidden)
-    assert not runtime._can_project_stage_logits()
-    torch.testing.assert_close(runtime._forward((0,), (0,), (0,), None), torch.tensor([[0.6, 0.8]]))
-    monkeypatch.setattr(model, "compute_logits", Qwen2ForCausalLM.compute_logits.__get__(model))
-    assert runtime._can_project_stage_logits()
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

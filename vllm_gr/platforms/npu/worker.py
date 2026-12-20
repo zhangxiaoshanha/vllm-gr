@@ -28,7 +28,7 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
-from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import VllmConfig
     from vllm.tasks import SupportedTask
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.worker.worker_base import CompilationTimes
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 class AscendWorker(WorkerBase):
     device: torch.device | None
+    # rc0 includes the PP transport in startup fingerprints. Native NPU is single-rank.
+    _pp_transport: None = None
     get_gr_worker_readiness = worker_backend_readiness
 
     def __init__(
@@ -189,8 +191,8 @@ class AscendWorker(WorkerBase):
         if self.device is not None:
             torch.npu.synchronize(self.device)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self._require_runner().get_kv_cache_spec()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._require_runner().get_kv_cache_layer_configs()
 
     def _apply_kv_plan(self, runner: AscendModelRunner, suffix: int) -> None:
         from vllm import envs

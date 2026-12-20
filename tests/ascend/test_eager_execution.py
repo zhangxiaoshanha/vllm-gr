@@ -148,18 +148,33 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
     module("vllm.v1.kv_cache_layout", KVCacheLayout=SimpleNamespace(LBNHC="LBNHC"))
 
     @dataclass
-    class FullAttentionSpec:
+    class AttentionSpec:
         block_size: int = 128
         num_kv_heads: int = 8
         head_size: int = 128
         head_size_v: int = 128
         dtype: torch.dtype = torch.bfloat16
+        cache_role: str | None = None
+        tokens_per_state: int = 1
+        kv_quant_mode: int = 0
+        num_head_slots: int | None = None
+        state_content_bytes: int | None = None
+        padding: int = 0
 
         @property
         def page_size_bytes(self) -> int:
-            return 2 * self.block_size * self.num_kv_heads * self.head_size * 2
+            return (
+                2 * self.block_size * self.num_kv_heads * self.head_size * int(self.dtype.itemsize)
+                + self.padding
+            )
 
-    module("vllm.v1.kv_cache_interface", FullAttentionSpec=FullAttentionSpec)
+    module(
+        "vllm.v1.kv_cache_interface",
+        AttentionSpec=AttentionSpec,
+        KVQuantMode=SimpleNamespace(NONE=0),
+    )
+    manager = object()
+    module("vllm.v1.core.single_type_kv_cache_manager", FullAttentionManager=manager)
     calls = []
 
     def scatter(
@@ -245,7 +260,8 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
         attn=attn,
         cache=cache_module,
         runner=runner_module,
-        spec=FullAttentionSpec,
+        spec=AttentionSpec,
+        manager=manager,
         calls=calls,
         module=module,
     )
@@ -255,14 +271,112 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
             delattr(package, name)
 
 
-def make_cache(native: SimpleNamespace, dtype: torch.dtype = torch.bfloat16) -> Any:
-    spec = native.spec(dtype=dtype)
-    config = SimpleNamespace(
-        num_blocks=6,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["layer"])],
-        kv_cache_tensors=[SimpleNamespace(size=6 * spec.page_size_bytes)],
+def cache_plan(native: SimpleNamespace, specs: dict[str, Any], blocks: int) -> SimpleNamespace:
+    page = next(iter(specs.values())).page_size_bytes
+    group = SimpleNamespace(
+        kv_cache_specs=specs,
+        layer_names=list(specs),
+        manager_cls=native.manager,
+        host_resident=False,
+        block_size=128,
     )
+    tensor = SimpleNamespace(
+        layers=list(specs),
+        size=blocks * page * len(specs),
+        layer_stride=blocks * page,
+        block_stride=page,
+        host_resident=False,
+        offset=0,
+    )
+    return SimpleNamespace(
+        num_blocks=blocks,
+        kv_cache_layout="LBNHC",
+        kv_cache_groups=[group],
+        kv_cache_tensors=[tensor],
+    )
+
+
+def make_cache(native: SimpleNamespace, dtype: torch.dtype = torch.bfloat16) -> Any:
+    config = cache_plan(native, {"layer": native.spec(dtype=dtype)}, 6)
     return native.cache.PagedKVCache(config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "changes,mixed",
+    [
+        ({"dtype": torch.float16}, True),
+        ({"num_kv_heads": 4}, True),
+        ({"head_size_v": 64}, True),
+        ({"head_size_v": 64}, False),
+        ({"dtype": torch.float32}, False),
+        ({"padding": 128}, False),
+        ({"block_size": 64}, False),
+        ({"tokens_per_state": 2}, False),
+        ({"kv_quant_mode": 1}, False),
+    ],
+)
+def test_rejects_invalid_or_mixed_layer_pages(
+    native_attention: SimpleNamespace, changes: dict[str, Any], mixed: bool
+) -> None:
+    native = native_attention
+    changed = native.spec(**changes)
+    first = native.spec() if mixed else changed
+    plan = cache_plan(native, {"a": first, "b": changed}, 3)
+    with pytest.raises(NotImplementedError):
+        native.cache.PagedKVCache(plan, torch.device("cpu"))
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "target,field,value",
+    [
+        ("plan", "kv_cache_layout", "LBHNC"),
+        ("group", "kv_cache_specs", {}),
+        ("group", "block_size", 64),
+        ("group", "manager_cls", object),
+        ("group", "host_resident", True),
+        ("tensor", "size", 1),
+        ("tensor", "layer_stride", 1),
+        ("tensor", "block_stride", 1),
+        ("tensor", "layers", ["a"]),
+        ("tensor", "offset", 1),
+    ],
+)
+def test_bad_plan_rejected_before_allocation(
+    native_attention: SimpleNamespace,
+    target: str,
+    field: str,
+    value: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = native_attention
+    plan = cache_plan(native, {"a": native.spec(), "b": native.spec()}, 3)
+    objects = {"plan": plan, "group": plan.kv_cache_groups[0], "tensor": plan.kv_cache_tensors[0]}
+    setattr(objects[target], field, value)
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: pytest.fail("allocated before validation"))
+    with pytest.raises(NotImplementedError):
+        native.cache.PagedKVCache(plan, torch.device("cpu"))
+
+
+def test_runner_collects_only_owned_layer_configs(native_attention: SimpleNamespace) -> None:
+    native = native_attention
+    config = SimpleNamespace()
+    layer = SimpleNamespace(
+        kv_sharing_target_layer_name=None,
+        get_kv_cache_config=lambda cfg: "raw",
+        get_attn_backend=lambda: "backend",
+    )
+    layers = {
+        "owned": layer,
+        "shared": SimpleNamespace(kv_sharing_target_layer_name="owned"),
+        "empty": SimpleNamespace(
+            kv_sharing_target_layer_name=None, get_kv_cache_config=lambda cfg: None
+        ),
+    }
+    native.module("vllm.config", get_layers_from_vllm_config=lambda cfg, cls: layers)
+    native.module("vllm.model_executor.layers.attention_layer_base", AttentionLayerBase=object)
+    native.module("vllm.v1.worker.utils", customize_layer_config=lambda *args: args)
+    runner = native.runner.AscendModelRunner(config, torch.device("cpu"))
+    assert runner.get_kv_cache_layer_configs() == {"owned": ("backend", "raw", "owned")}
 
 
 def oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -278,6 +392,33 @@ def oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         .squeeze(0)
         .transpose(0, 1)
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+def test_fresh_batched_prefill_selects_layout_by_dtype(
+    native_attention: SimpleNamespace, dtype: torch.dtype
+) -> None:
+    native = native_attention
+    cache = make_cache(native, dtype).caches["layer"]
+    gen = torch.Generator().manual_seed(123)
+    q = torch.randn((5, 16, 128), generator=gen).to(dtype)
+    k = torch.randn((5, 8, 128), generator=gen).to(dtype)
+    v = torch.randn((5, 8, 128), generator=gen).to(dtype)
+    table = torch.tensor([[2], [0]], dtype=torch.int32)
+    mask = native.attn.create_causal_mask(torch.device("cpu"))
+    metadata = native.attn.AscendAttentionMetadata(
+        (0, 3, 5), (3, 2), table, torch.tensor([256, 257, 258, 0, 1], dtype=torch.int32), mask
+    )
+
+    impl = native.attn.AscendAttentionImpl(16, 128, 128**-0.5, 8)
+    out = torch.empty_like(q)
+    assert impl.forward(None, q, k, v, cache, metadata, out) is out
+    if dtype == torch.float16:
+        assert native.calls == [([3, 5], [3, 2])]
+    else:
+        assert native.calls == [(3, 3), (2, 2)]
+    expected = torch.cat([oracle(q[:3], k[:3], v[:3]), oracle(q[3:], k[3:], v[3:])])
+    torch.testing.assert_close(out, expected.to(dtype), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
@@ -370,6 +511,24 @@ def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> 
     assert torch.all(tensor[:, 4] == 0)
 
 
+@pytest.mark.parametrize("zero,src,dst", [(2, 0, 1), (0, -1, 1), (0, 1, 2)])  # type: ignore[misc]
+def test_scheduler_cannot_address_extra_pages(
+    native_attention: SimpleNamespace, zero: int, src: int, dst: int
+) -> None:
+    native = native_attention
+    plan = cache_plan(native, {"a": native.spec(), "b": native.spec()}, 2)
+    cache = native.cache.PagedKVCache(plan, torch.device("cpu"), extra_blocks=1)
+    assert cache.num_blocks == 2
+    for tensor in cache.caches.values():
+        assert tensor.shape[1] == 3
+        tensor.fill_(1)
+    copy = SimpleNamespace(src_block_id=src, dst_block_id=dst)
+    with pytest.raises(ValueError, match="logical block range"):
+        cache.apply_scheduler_updates(frame(zero=[zero], copies=[copy]))
+    for tensor in cache.caches.values():
+        assert torch.all(tensor == 1)
+
+
 def test_unpaged_attention_requires_equal_lengths(native_attention: SimpleNamespace) -> None:
     native = native_attention
     q = torch.zeros((1, 16, 128))
@@ -393,15 +552,7 @@ def test_runner_shutdown_unbinds_present_cache_layers(
     native_attention: SimpleNamespace, replace_layer: bool
 ) -> None:
     native = native_attention
-    spec = native.spec()
-    config = SimpleNamespace(
-        num_blocks=2,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["first", "second"])],
-        kv_cache_tensors=[
-            SimpleNamespace(size=2 * spec.page_size_bytes),
-            SimpleNamespace(size=2 * spec.page_size_bytes),
-        ],
-    )
+    config = cache_plan(native, {"first": native.spec(), "second": native.spec()}, 2)
 
     class Layer:
         def bind_kv_cache(self, cache: torch.Tensor) -> None:
@@ -422,7 +573,10 @@ def test_runner_shutdown_unbinds_present_cache_layers(
     )
     runner._registered_layers.update(first=first, second=second)
     runner.initialize_kv_cache(config)
-    assert first.kv_cache.numel() > 0 and second.kv_cache.numel() > 0
+    for cache in (first.kv_cache, second.kv_cache):
+        assert cache.shape == (2, 2, 128, 8, 128)
+        assert cache.is_contiguous()
+    assert first.kv_cache.data_ptr() != second.kv_cache.data_ptr()
     if replace_layer:
         context["first"] = unrelated
     else:
@@ -534,3 +688,22 @@ def test_invalid_step_fails_before_cache_update(
         runner.execute_step(first, decode_token_ids={}, output_request_ids=logical_order)
     assert torch.all(cached[:, 2] == 1)
     assert not runner.requests
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_zero_block_plan_requires_private_profiling_pages(
+    native_attention: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native = native_attention
+    plan = cache_plan(native, {"layer": native.spec()}, 3)
+    plan.num_blocks = 0
+    device = torch.device("cpu")
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "zeros", lambda *a, **kw: pytest.fail("allocated before validation"))
+        with pytest.raises(ValueError, match="KV profiling"):
+            native.cache.PagedKVCache(plan, device, extra_blocks=1)
+        plan.kv_cache_tensors = []
+        with pytest.raises(ValueError, match="KV profiling"):
+            native.cache.PagedKVCache(plan, device)
+    cache = native.cache.PagedKVCache(plan, device, extra_blocks=1)
+    assert cache.num_blocks == 0 and cache.caches["layer"].shape[1] == 1

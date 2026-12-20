@@ -212,10 +212,10 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens = qkv.shape[0]
         q, k, v = qkv.split([2048, 1024, 1024], dim=-1)
-        q_norm = torch.ops.npu.npu_rms_norm.default(q.reshape(tokens, 16, 128), q_weight.detach())[
+        q_norm = torch.ops.npu.npu_rms_norm.default(q.view(tokens, -1, 128), q_weight.detach())[
             0
         ].reshape(tokens, 2048)
-        k_norm = torch.ops.npu.npu_rms_norm.default(k.reshape(tokens, 8, 128), k_weight.detach())[
+        k_norm = torch.ops.npu.npu_rms_norm.default(k.view(tokens, -1, 128), k_weight.detach())[
             0
         ].reshape(tokens, 1024)
         if neox:

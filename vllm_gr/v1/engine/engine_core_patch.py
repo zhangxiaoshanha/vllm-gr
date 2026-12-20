@@ -37,21 +37,11 @@ def _wrap_kv_init_for_scheduler(original):
         # The running constructor predates our __init__ wrapper. This method
         # is looked up after plugin loading and before get_scheduler_cls().
         if not getattr(self, "_gr_scheduler_checked", False):
-            # Native init has already created the executor. The caller cannot
-            # shut it down if scheduler selection prevents construction.
-            try:
-                from vllm_gr.config.scheduler import select_gr_scheduler
+            # EngineCore owns executor cleanup on any KV initialization failure.
+            from vllm_gr.config.scheduler import select_gr_scheduler
 
-                select_gr_scheduler(vllm_config)
-                self._gr_scheduler_checked = True
-            except Exception:
-                try:
-                    self.model_executor.shutdown()
-                except Exception:
-                    logger.exception(
-                        "Failed to shut down executor after scheduler selection failed"
-                    )
-                raise
+            select_gr_scheduler(vllm_config)
+            self._gr_scheduler_checked = True
         return original(self, vllm_config)
 
     setattr(initialize, "_gr_scheduler_selection", True)
@@ -82,10 +72,9 @@ def make_patched_engine_init(original):
             self._gr_scheduler_checked = True
 
         original(self, *args, **kwargs)
-        from vllm_gr.v1.engine.core import loaded_constraint_trie_count
         from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
 
-        verify_engine_backend_readiness(self)
+        trie_count = verify_engine_backend_readiness(self)
 
         config = GRConfig.from_vllm_config(self.vllm_config)
         if config.user_kv.enabled:
@@ -101,10 +90,8 @@ def make_patched_engine_init(original):
                 raise
         if config.beam_max_width is None:
             return
-        counts = self.model_executor.collective_rpc(loaded_constraint_trie_count)
-        if not counts or any(type(n) is not int or n < 1 or n != counts[0] for n in counts):
-            raise RuntimeError("Workers disagree on the loaded constraint table Trie count")
-        self._gr_trie_count = self.scheduler._gr_trie_count = counts[0]
+        assert trie_count is not None
+        self._gr_trie_count = self.scheduler._gr_trie_count = trie_count
 
     setattr(initialize, "_gr_trie_capacity_patch", True)
     return initialize
@@ -115,7 +102,9 @@ def make_patched_pause_scheduler(original):
         return original
 
     @wraps(original)
-    def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
+    def pause_scheduler(
+        self, mode="abort", clear_cache=True, reset_connector=True, reset_mm_cache=True
+    ):
         from vllm_gr.v1.core.sched.beam_async_scheduler import has_active_gr_sessions
 
         if mode == "keep" and clear_cache and has_active_gr_sessions(self.scheduler):
@@ -123,7 +112,13 @@ def make_patched_pause_scheduler(original):
                 "Cannot clear the KV cache while keeping active GR Beam sessions. "
                 "Use clear_cache=False to keep them, or mode='wait' where supported to drain them."
             )
-        return original(self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector)
+        return original(
+            self,
+            mode=mode,
+            clear_cache=clear_cache,
+            reset_connector=reset_connector,
+            reset_mm_cache=reset_mm_cache,
+        )
 
     setattr(pause_scheduler, _PAUSE_PATCH_MARKER, True)
     return pause_scheduler

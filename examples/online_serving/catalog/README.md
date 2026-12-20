@@ -123,7 +123,9 @@ python tools/constraints/build_constraint_table.py \
 
 ## Write the server configuration
 
-Generate the server YAML using the printed digest values.
+Generate the server YAML using the printed digest values. On CUDA, both
+the preparer and the commands below disable IR wrapping for OneRec. HTTP,
+gRPC and offline evaluation share this setting.
 
 ```bash
 ARTIFACT_DIGEST=$(awk '$1 == "artifact_digest:" {print $2}' "$ONEREC_WORKDIR/digests.txt")
@@ -148,6 +150,9 @@ gr:
       artifact: "${ARTIFACT_DIGEST:?Build the Constraint Table first}"
       tokenizer: "${TOKENIZER_DIGEST:?Build the Constraint Table first}"
 EOF
+if [ "$ONEREC_BACKEND" = cuda ]; then
+  printf 'compilation-config:\n  ir_enable_torch_wrap: false\n' >> "$ONEREC_WORKDIR/vllm_gr_config.yaml"
+fi
 ```
 
 HTTP and gRPC share [the same allowed prompt counts](../../../docs/configuration/README.md#batch-sizes-and-token-budgets).
