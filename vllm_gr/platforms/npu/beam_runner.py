@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 
 from vllm_gr.constraints.backend import HostRoots, SelectionRequest
@@ -56,6 +58,16 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
     return batch, min(batch * gr.beam_max_width, budget)
 
 
+def constraint_preparer(options, *, expected_depth: int | None = None):
+    """Apply the same resolved options at startup, Trie reload and weight refresh."""
+    return partial(
+        prepare_constraint_backend,
+        stage_lm_head=bool(options.get("stage_lm_head")),
+        enable_narrow_trie=bool(options.get("enable_sid_fastpaths")),
+        expected_depth=expected_depth,
+    )
+
+
 def prepare_constraint_backend(
     runner,
     backend,
@@ -73,6 +85,8 @@ def prepare_constraint_backend(
     if isinstance(backend, AscendConstraintBackend):
         backend.enable_narrow_trie = stage_lm_head and enable_narrow_trie
     backend.prepare_stage_vocab(stage_lm_head)
+    if stage_lm_head and backend.stage_vocab is not None:
+        backend.refresh_stage_projection(runner.get_model())
     if metadata.max_degrees and runner.beam_execution is not None:
         # A narrower Trie can increase the row chunk and require more scratch.
         from .ops.warmup import _profile_constraint_selection
@@ -83,8 +97,6 @@ def prepare_constraint_backend(
         ):
             _profile_constraint_selection(runner, backend)
             runner.synchronize()
-    if stage_lm_head and backend.stage_vocab is not None:
-        backend.refresh_stage_projection(runner.get_model())
 
 
 def _retire_bound(runner, frame):
@@ -110,7 +122,7 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
-        self.enable_narrow_trie = bool(options.get("enable_sid_fastpaths"))
+        self._prepare_backend = constraint_preparer(options)
         self._compact_history = None
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
@@ -126,7 +138,7 @@ class AscendBeamExecution:
             from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
             if not isinstance(constraint_backend, VersionedConstraintTable):
-                self._prepare_backend(constraint_backend)
+                self._prepare_backend(self.runner, constraint_backend)
         elif self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
@@ -163,14 +175,6 @@ class AscendBeamExecution:
         ):
             raise RuntimeError("Weight reload requires a drained GR session")
 
-    def _prepare_backend(self, backend):
-        prepare_constraint_backend(
-            self.runner,
-            backend,
-            stage_lm_head=self.stage_lm_head,
-            enable_narrow_trie=self.enable_narrow_trie,
-        )
-
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -180,9 +184,9 @@ class AscendBeamExecution:
             return
         if isinstance(self.constraint_backend, VersionedConstraintTable):
             for backend in self.constraint_backend.tables.values():
-                self._prepare_backend(backend)
+                self._prepare_backend(self.runner, backend)
         elif self.constraint_backend is not None:
-            self._prepare_backend(self.constraint_backend)
+            self._prepare_backend(self.runner, self.constraint_backend)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:

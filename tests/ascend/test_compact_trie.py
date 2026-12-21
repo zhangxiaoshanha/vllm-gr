@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Compare compact and full logits on identical fixed-depth catalog states."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
-from vllm_gr.constraints.backend import BackendState, HostRoots, SelectionRequest
+from vllm_gr.constraints.backend import BackendState, HostRoots, SelectionRequest, SelectionResult
 from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
 from vllm_gr.platforms.npu.candidates import AscendConstraintBackend, StageProjection
@@ -32,6 +34,77 @@ def _layout(paths: list[tuple[int, ...]], vocab: int) -> TrieLayout:
         tokenizer_digest="sha256:" + "a" * 64,
         artifact_digest="sha256:" + "b" * 64,
     )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("fail_compact", [False, True])  # type: ignore[misc]
+def test_compact_trie_reload_profiles_both_widths(
+    monkeypatch: pytest.MonkeyPatch, fail_compact: bool
+) -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.beam_runner import constraint_preparer
+    from vllm_gr.v1.worker import hot_update
+
+    device = torch.device("cpu")
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 512, bias=False),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    runner = SimpleNamespace(
+        device=device,
+        get_model=lambda: model,
+        beam_execution=None,
+        synchronize=lambda: None,
+        vllm_config=SimpleNamespace(
+            additional_config={},
+            model_config=SimpleNamespace(
+                get_vocab_size=lambda: 512, dtype=torch.float32, head_dtype=None
+            ),
+        ),
+    )
+
+    def backend(size: int) -> AscendConstraintBackend:
+        layout = _layout([(0, 1, 2, 3, i) for i in range(size)], 512)
+        return AscendConstraintBackend(layout, device=device, max_top_k=4, max_rows=16)
+
+    active = backend(2)
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        active,
+        prepare_backend=constraint_preparer(
+            {"stage_lm_head": True, "enable_sid_fastpaths": True}, expected_depth=4
+        ),
+    )
+    runner.constraint_backend = tables
+    runner.beam_execution = SimpleNamespace(gr_config=GRConfig(beam_max_width=4))
+    replacement = backend(3)
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    select = replacement.select_request
+    shapes = []
+
+    def probe(logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        assert replacement.enable_narrow_trie
+        shapes.append(tuple(logits.shape))
+        if fail_compact and logits.shape == (16, 128) and request.step == 3:
+            raise RuntimeError("compact probe failed")
+        return select(logits, request)
+
+    monkeypatch.setattr(replacement, "select_request", probe)
+    try:
+        if fail_compact:
+            with pytest.raises(RuntimeError, match="compact probe failed"):
+                tables.reload("wider", "v2")
+            assert replacement.state is BackendState.CLOSED
+            assert tables.current is active and active.stage_projection is not None
+            assert active.stage_projection.compute_logits(torch.ones(1, 2), 0).shape == (1, 128)
+        else:
+            assert tables.reload("wider", "v2") is replacement
+            assert tables.current is replacement
+        assert shapes == [(16, 512)] * 4 + [(16, 128)] * 4
+    finally:
+        tables.close()
 
 
 @pytest.mark.parametrize("target", _DEVICES)  # type: ignore[misc]
