@@ -587,7 +587,8 @@ class AscendGraphManager:
 
         # The compiler owns A2 QKV eligibility. XAttention can bind its output
         # independently, including when the bank cannot use shorter views.
-        self._capture_bound_decode(entry)
+        bindings = DecodeBindings.from_model(self.runner.get_model(), metadata)
+        self._capture_bound_decode(entry, bindings)
         history = bank.prepare_compact_history(self.gr.deployment.beam_width)
         if history is None:
             return
@@ -596,10 +597,10 @@ class AscendGraphManager:
             compact = replace(metadata, suffix_caches=caches)
             short = DecodeGraph(entry.ids, entry.positions, compact, bank)
             entry.shorter[live] = short
-            self._capture_bound_decode(short)
+            # Only the layer index is shared. Each graph owns its pending writes and hits.
+            self._capture_bound_decode(short, replace(bindings, metadata=compact))
 
-    def _capture_bound_decode(self, entry: DecodeGraph) -> None:
-        bindings = DecodeBindings(self.runner.get_model(), entry.metadata)
+    def _capture_bound_decode(self, entry: DecodeGraph, bindings: DecodeBindings) -> None:
         with bind_decode(bindings):
             self._capture(entry, entry.metadata)
         entry.hits.update(bindings.hits)

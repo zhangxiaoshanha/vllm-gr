@@ -160,7 +160,7 @@ def test_sid_qkv_matches_outputs_and_only_writes_live_slot(
         step_tensor=torch.ones(1, device="npu", dtype=torch.int32),
         beam_slots=torch.zeros(1, device="npu", dtype=torch.int32),
     )
-    binding = DecodeBindings(SimpleNamespace(modules=lambda: [layer]), md)
+    binding = DecodeBindings.from_model(SimpleNamespace(modules=lambda: [layer]), md)
     for step in (0, *range(1, steps + 1), steps + 1):
         md.step_tensor.fill_(step)
         bank.fill_(-91)

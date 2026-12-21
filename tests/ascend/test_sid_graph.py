@@ -101,7 +101,10 @@ def test_attention_binding_without_compact_history(steps: int, width: int) -> No
 @pytest.mark.parametrize("xllm", [True, False])  # type: ignore[misc]
 def test_short_graph_identity(steps: int, xllm: bool) -> None:
     m, manager = _manager(steps, xllm=xllm)
+    modules = Mock(return_value=[])
+    manager.runner.get_model = lambda: SimpleNamespace(modules=modules)
     manager._capture_decode(1, 32)
+    modules.assert_called_once_with()
     entry = manager.decode[1, 32]
     bank = entry.suffix_bank
     assert len(entry.shorter) == steps - 1

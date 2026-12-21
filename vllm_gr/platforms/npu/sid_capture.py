@@ -6,8 +6,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from .attention import BeamDecodeMetadata
 
 _ACTIVE: ContextVar[DecodeBindings | None] = ContextVar("ascend_sid_decode", default=None)
 
@@ -16,14 +21,18 @@ def active_decode() -> DecodeBindings | None:
     return _ACTIVE.get()
 
 
+@dataclass(slots=True)
 class DecodeBindings:
     """Match a fused QKV producer to its own attention consumer by storage identity."""
 
-    def __init__(self, model, metadata):
-        self.metadata = metadata
-        self._weights: dict[tuple[int, int], str | None] = {}
-        self._pending: dict[str, tuple[int, int, int]] = {}
-        self.hits: set[str] = set()
+    metadata: BeamDecodeMetadata
+    _weights: dict[tuple[int, int], str | None]
+    _pending: dict[str, tuple[int, int, int]] = field(default_factory=dict, init=False)
+    hits: set[str] = field(default_factory=set, init=False)
+
+    @classmethod
+    def from_model(cls, model, metadata) -> DecodeBindings:
+        weights: dict[tuple[int, int], str | None] = {}
         for mod in model.modules():
             name = getattr(getattr(mod, "attn", None), "layer_name", None)
             if name not in metadata.suffix_caches:
@@ -33,7 +42,8 @@ class DecodeBindings:
             if q is not None and k is not None:
                 key = (q.data_ptr(), k.data_ptr())
                 # Shared norm weights do not identify a unique layer.
-                self._weights[key] = None if key in self._weights else name
+                weights[key] = None if key in weights else name
+        return cls(metadata, weights)
 
     def start_capture(self) -> None:
         """Drop warmup observations before recording the actual graph."""

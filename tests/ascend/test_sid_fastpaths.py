@@ -92,7 +92,7 @@ def test_binding_restored_on_error() -> None:
     assert active_decode() is None
     model = SimpleNamespace(modules=lambda: [])
     with pytest.raises(RuntimeError, match="injected"):
-        with bind_decode(DecodeBindings(model, None)):
+        with bind_decode(DecodeBindings.from_model(model, None)):
             assert active_decode() is not None
             with bind_decode(None):
                 assert active_decode() is None
@@ -115,15 +115,15 @@ def test_unambiguous_bindings() -> None:
         beam_slots=torch.zeros(1, dtype=torch.int32),
     )
     x = torch.empty(32, 1536)
-    bindings = DecodeBindings(SimpleNamespace(modules=lambda: [layer]), md)
+    bindings = DecodeBindings.from_model(SimpleNamespace(modules=lambda: [layer]), md)
     assert bindings.destination(q, k, x, 512)[0] == "a"
     assert bindings.destination(q, k, x, 1024) is None
-    ambiguous = DecodeBindings(SimpleNamespace(modules=lambda: [layer, layer]), md)
+    ambiguous = DecodeBindings.from_model(SimpleNamespace(modules=lambda: [layer, layer]), md)
     assert ambiguous.destination(q, k, x, 512) is None
 
 
 def test_binding_requires_a_fresh_matching_producer() -> None:
-    bindings = DecodeBindings(SimpleNamespace(modules=lambda: []), None)
+    bindings = DecodeBindings.from_model(SimpleNamespace(modules=lambda: []), None)
     q, k, v = (torch.empty(2, 2) for _ in range(3))
     bindings.record("a", q, k, v)
     assert not bindings.consume("b", q, k, v)
