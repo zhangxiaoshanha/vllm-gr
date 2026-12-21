@@ -88,15 +88,9 @@ def prepare_constraint_backend(
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
     if metadata.max_degrees and runner.beam_execution is not None:
-        # A narrower Trie can increase the row chunk and require more scratch.
-        from .ops.warmup import _profile_constraint_selection
+        from .ops.warmup import profile_constraint_replacement
 
-        active = runner.constraint_backend.current.info.table_metadata
-        if any(
-            new != old for new, old in zip(metadata.max_degrees, active.max_degrees, strict=True)
-        ):
-            _profile_constraint_selection(runner, backend)
-            runner.synchronize()
+        profile_constraint_replacement(runner, backend)
 
 
 def _retire_bound(runner, frame):

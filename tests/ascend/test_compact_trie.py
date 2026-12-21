@@ -39,8 +39,9 @@ def _layout(paths: list[tuple[int, ...]], vocab: int) -> TrieLayout:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("fail_compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("change", ["degree", "vocabulary"])  # type: ignore[misc]
 def test_compact_trie_reload_profiles_both_widths(
-    monkeypatch: pytest.MonkeyPatch, fail_compact: bool
+    monkeypatch: pytest.MonkeyPatch, fail_compact: bool, change: str
 ) -> None:
     pytest.importorskip("vllm")
     from vllm_gr.config import GRConfig
@@ -65,11 +66,13 @@ def test_compact_trie_reload_profiles_both_widths(
         ),
     )
 
-    def backend(size: int) -> AscendConstraintBackend:
-        layout = _layout([(0, 1, 2, 3, i) for i in range(size)], 512)
+    def backend(size: int, offset: int = 0) -> AscendConstraintBackend:
+        paths = [(0, p, 2, 3, p * offset + i) for p in range(2) for i in range(size)]
+        layout = _layout(paths, 512)
         return AscendConstraintBackend(layout, device=device, max_top_k=4, max_rows=16)
 
-    active = backend(2)
+    # Disjoint children can widen the aligned projection without changing any degree.
+    active = backend(2 if change == "degree" else 65)
     tables = hot_update.versioned_constraint_table(
         runner,
         active,
@@ -79,7 +82,8 @@ def test_compact_trie_reload_profiles_both_widths(
     )
     runner.constraint_backend = tables
     runner.beam_execution = SimpleNamespace(gr_config=GRConfig(beam_max_width=4))
-    replacement = backend(3)
+    replacement = backend(3) if change == "degree" else backend(65, offset=65)
+    width = 128 if change == "degree" else 256
     monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
     select = replacement.select_request
     shapes = []
@@ -87,7 +91,7 @@ def test_compact_trie_reload_profiles_both_widths(
     def probe(logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
         assert replacement.enable_narrow_trie
         shapes.append(tuple(logits.shape))
-        if fail_compact and logits.shape == (16, 128) and request.step == 3:
+        if fail_compact and logits.shape == (16, width) and request.step == 3:
             raise RuntimeError("compact probe failed")
         return select(logits, request)
 
@@ -102,7 +106,7 @@ def test_compact_trie_reload_profiles_both_widths(
         else:
             assert tables.reload("wider", "v2") is replacement
             assert tables.current is replacement
-        assert shapes == [(16, 512)] * 4 + [(16, 128)] * 4
+        assert shapes == [(16, 512)] * 4 + [(16, width)] * 4
     finally:
         tables.close()
 
