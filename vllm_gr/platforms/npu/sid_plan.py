@@ -75,6 +75,10 @@ def fixed_schedule(width: int, schedule, per_parent) -> bool:
     return all(w == width for w in (schedule or ())) and all(w == width for w in (per_parent or ()))
 
 
+def layer_views(storage, layers):
+    return {name: (storage[0, i], storage[1, i]) for i, name in enumerate(layers)}
+
+
 def compact_views(storage, layers, plan: Expansion):
     """Key by one-based valid length. Final capacity uses the original bank."""
     kv, count, batch, width, heads, steps, dim = storage.shape
@@ -87,7 +91,7 @@ def compact_views(storage, layers, plan: Expansion):
     for live in range(1, steps):
         offset = unit if live == steps - 1 else 0
         view = flat.narrow(0, offset, unit * live).view(kv, count, batch, width, heads, live, dim)
-        views[live] = {name: (view[0, i], view[1, i]) for i, name in enumerate(names)}
+        views[live] = layer_views(view, names)
     return views
 
 

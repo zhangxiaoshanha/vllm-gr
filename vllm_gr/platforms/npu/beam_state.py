@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .sid_plan import CompactHistory, fixed_schedule
+from .sid_plan import CompactHistory, compact_views, fixed_schedule, layer_views, plan_for_bank
 
 if TYPE_CHECKING:
     from .ops.beam_kernel import BeamAdvanceWorkspace
@@ -161,10 +161,7 @@ class PackedSuffixKV:
             dtype=dtype,
             device=device,
         )
-        self.caches = {
-            layer: (self.storage[0, index], self.storage[1, index])
-            for index, layer in enumerate(layers)
-        }
+        self.caches = layer_views(self.storage, layers)
         self.batch_size = batch_size
         self.beam_width = beam_width
         self.steps = steps
@@ -191,6 +188,17 @@ class PackedSuffixKV:
     @torch.inference_mode()
     def reset(self) -> None:
         self.storage.zero_()
+
+    def prepare_compact_history(self, widths: tuple[int, ...] | None) -> CompactHistory | None:
+        """Bind shorter graphs to this bank only for a fixed deployment schedule."""
+        if tuple(widths or ()) != (self.beam_width,) * (self.steps + 1):
+            return None
+        plan = plan_for_bank(tuple(self.storage.shape))
+        if plan is None:
+            return None
+        views = compact_views(self.storage, self.caches, plan)
+        self.compact = CompactHistory(self.storage, plan, views)
+        return self.compact
 
     def history_for(self, params) -> CompactHistory | None:
         """Choose a layout once per session. Width changes need the full bank."""

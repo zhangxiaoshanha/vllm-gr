@@ -21,7 +21,6 @@ from .attention import (
 from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
 from .sid_capture import DecodeBindings, active_decode, bind_decode
-from .sid_plan import CompactHistory, compact_views, plan_for_bank
 
 if TYPE_CHECKING:
     from torch_npu.npu import NPUGraph
@@ -589,18 +588,10 @@ class AscendGraphManager:
         # The compiler owns A2 QKV eligibility. XAttention can bind its output
         # independently, including when the bank cannot use shorter views.
         self._capture_bound_decode(entry)
-        # supports_xllm_beam already excludes Trie tables, even with the
-        # default decision setting. Only a fixed schedule can reuse this bank.
-        widths = self.gr.deployment.beam_width
-        if tuple(widths or ()) != (width,) * (self.steps + 1):
+        history = bank.prepare_compact_history(self.gr.deployment.beam_width)
+        if history is None:
             return
-        plan = plan_for_bank(tuple(bank.storage.shape))
-        if plan is None:
-            return
-        bank.compact = CompactHistory(
-            bank.storage, plan, compact_views(bank.storage, bank.caches, plan)
-        )
-        for live, caches in bank.compact.views.items():
+        for live, caches in history.views.items():
             # Shorter graphs share the staging tensors and bind a view of the same bank.
             compact = replace(metadata, suffix_caches=caches)
             short = DecodeGraph(entry.ids, entry.positions, compact, bank)
