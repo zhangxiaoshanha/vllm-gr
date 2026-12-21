@@ -167,10 +167,11 @@ checks HTTP routing, graph reuse and cleanup on the CUDA ModelRunner V2.
 
 ## Device behavior and updates
 
-- CUDA and Ascend NPU both select a Trie per prompt. On CUDA, combining catalogs
-  can widen the vocabulary window used for scoring and change rankings.
-  Ascend normalizes over the legal candidates at the current prefix. Raw
-  scores from the two backends can differ.
+- CUDA and native Ascend select legal tokens from the prompt's Trie and score
+  them over a shared logits window. A compact Ascend head projects the union
+  of tokens for the current stage across all Tries. CUDA can use a continuous
+  slice spanning multiple stages. Combining catalogs can widen either window
+  and change rankings. Different windows can yield different raw scores.
 - CUDA asynchronous Beam serving supports online table replacement. The new
   table must preserve the loaded Trie count and vocabulary projection. On
   Ascend, restart the engine with the replacement table. Follow the

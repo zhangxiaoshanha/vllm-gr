@@ -9,6 +9,21 @@ import torch
 from vllm_gr.constraints.scoring import INVALID_LOGIT, score_selected_tokens
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_opposite_fp32_extremes_have_finite_scaled_gap() -> None:
+    limit = torch.finfo(torch.float32).max
+    logits = torch.tensor([[limit, -limit], [limit, -limit]])
+    ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    temperatures = torch.tensor([2.0, limit])
+    actual = score_selected_tokens(
+        logits, ids, torch.ones_like(ids, dtype=torch.bool), temperatures
+    )
+    expected = (logits.double() / temperatures[:, None]).log_softmax(1).float()
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
 def test_selected_scores_use_a_shared_domain_across_parent_rows() -> None:
     # Each row has one legal token.  Legal-set normalization would incorrectly
     # return zero for both and erase the model's strong preference for row 1.
@@ -48,11 +63,19 @@ def test_selected_scores_support_vocab_offset_temperature_and_padding() -> None:
     assert torch.equal(logits, original)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_all_negative_infinity_preserves_mask_and_no_viable_token() -> None:
+    logits = torch.tensor([[-torch.inf, -torch.inf], [-torch.inf, 0.0]])
+    token_ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    valid_mask = torch.tensor([[True, False], [True, True]])
+    actual = score_selected_tokens(logits, token_ids, valid_mask, torch.zeros(1))
+    expected = torch.tensor([[-torch.inf, INVALID_LOGIT], [-torch.inf, 0.0]])
+    torch.testing.assert_close(actual, expected)
+
+
 def test_inf_window_surfaces_error_signal_in_shared_reference() -> None:
-    # A +inf window element gives a +inf logsumexp, which the shared reference
-    # turns into NaN logprobs (matching the fused CUDA kernel): the row
-    # surfaces the engine's protocol error (beam_device_error) instead of
-    # yielding garbage finite values.
+    # A +inf anywhere in the window must surface as NaN even for finite
+    # selected tokens, matching the fused CUDA kernel's beam error signal.
     logits = torch.tensor([[0.0, 1.0, float("inf")]])
     finite_selected = score_selected_tokens(
         logits,

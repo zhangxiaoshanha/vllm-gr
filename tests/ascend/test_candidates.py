@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from tests.ascend.sid_reference import SIDReference
+from tests.helpers.npu import require_npu
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
@@ -206,40 +207,55 @@ def test_root_rebasing_keeps_artifact_immutable() -> None:
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_constraint_profile_widens_full_decode_batch(compact: bool) -> None:
+def test_constraint_profile_widens_full_decode_batch(
+    compact: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu import candidates
     from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
 
     calls = []
+    windows: list[int] = []
+    score = candidates.score_selected_tokens
+
+    def observe_scores(window: torch.Tensor, *args: Any) -> torch.Tensor:
+        windows.append(window.shape[1])
+        return score(window, *args)
 
     def observe(logits: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
         calls.append((logits.shape, logits.dtype))
         return _fused_candidate_set_op(logits, *args)
 
     device = torch.device("cpu")
-    backend = AscendConstraintBackend(_table(), device=device, max_top_k=4, max_rows=16, op=observe)
+    # The widest unpadded stage still uses dense scoring, unlike the full head.
+    table = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 12288, tokenizer_digest="sha256:" + "b" * 64
+    ).compile_catalog([[str(i // 64), str(i + 128), "9000"] for i in range(8192)])
+    backend = AscendConstraintBackend(table, device=device, max_top_k=4, max_rows=16, op=observe)
     backend.prepare_stage_vocab(compact)
     if compact:
         model = SimpleNamespace(
-            lm_head=torch.nn.Linear(2, 512, bias=False, dtype=torch.bfloat16),
+            lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
             logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
         )
         backend.refresh_stage_projection(cast(Any, model))
     calls.clear()
+    monkeypatch.setattr(candidates, "score_selected_tokens", observe_scores)
     runner = SimpleNamespace(
         device=device,
         beam_execution=SimpleNamespace(gr_config=GRConfig(beam_max_width=4)),
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
-                head_dtype=None, dtype=torch.bfloat16, get_vocab_size=lambda: 512
+                head_dtype=None, dtype=torch.bfloat16, get_vocab_size=lambda: 12288
             )
         ),
     )
     _profile_constraint_selection(runner, backend)
-    expected = [((16, 512), torch.float32)]
+    expected = [((16, 12288), torch.float32)]
     if compact:
-        expected.append(((16, 128), torch.float32))
+        expected.extend([((16, 8320), torch.float32)] * 3)
     assert calls == expected
+    assert windows == ([12288, 128, 8192, 1] if compact else [12288])
     backend.close()
 
 
@@ -296,12 +312,30 @@ def test_wider_trie_reload_keeps_active_projection_on_allocation_failure(
     tables.close()
 
 
+def _stage_logits(
+    full: torch.Tensor, backend: AscendConstraintBackend, step: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pair backend input with global-ID logits for the independent CPU oracle."""
+    vocab = backend.stage_vocab
+    if vocab is None:
+        return full, full
+    projected = sorted({path[step] for root in _ROOTS for path in root})
+    assert vocab.stage_token_ids[step].tolist() == projected
+    # An accidentally included alignment column would dominate the normalizer.
+    compact = torch.nn.functional.pad(
+        full[:, projected], (0, vocab.vocab_size - len(projected)), value=1000
+    )
+    window = torch.full_like(full, -torch.inf)
+    window[:, projected] = full[:, projected]
+    return compact, window
+
+
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("step", [0, 1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("broadcast_temperature", [False, True])  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
+def test_mixed_tries_match_shared_window_oracle_in_physical_row_order(
     compact: bool, step: int, broadcast_temperature: bool
 ) -> None:
     calls: list[int] = []
@@ -332,14 +366,7 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
     )
     temperatures = torch.tensor([2.0] if broadcast_temperature else [0.0, 2.0, 0.5, 1.0, 3.0, 1.0])
     full = torch.randn(6, 512, generator=torch.Generator().manual_seed(913)).bfloat16()
-    vocab = backend.stage_vocab
-    logits = full
-    if compact:
-        assert vocab is not None
-        ids = vocab.stage_token_ids[step]
-        logits = torch.nn.functional.pad(
-            full.index_select(1, ids), (0, vocab.vocab_size - ids.numel()), value=1000
-        )
+    logits, window = _stage_logits(full, backend, step)
     metadata = ConstraintMetadata(
         prefixes, temperatures, step, 4, torch.tensor(roots, dtype=torch.int32)
     )
@@ -358,7 +385,7 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
         torch.testing.assert_close(output.valid_mask, checked.valid_mask)
         reference = SIDReference(_ROOTS, depth=3, vocab_size=512)
         expected = reference.select(
-            full, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], 4
+            window, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], 4
         )
         mask = expected.valid_mask
         torch.testing.assert_close(output.valid_mask, mask)
@@ -395,11 +422,261 @@ def test_host_routing_ignores_device_root_metadata() -> None:
         backend.close()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
+    backend = AscendConstraintBackend(
+        _table(), device=torch.device("cpu"), max_top_k=2, max_rows=2, op=_fused_candidate_set_op
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        # Both parents have equal cumulative scores. Only 221 is legal after
+        # (53, 137), while (11, 7) permits both 101 and 211.
+        logits = torch.full((2, 512), -20.0)
+        logits[:, 101] = 8.0
+        logits[0, 221] = 0.0
+        logits[1, 211] = 7.0
+        logits, _ = _stage_logits(logits, backend, 2)
+        metadata = ConstraintMetadata(
+            torch.tensor([[53, 137, 0], [11, 7, 0]], dtype=torch.int32), torch.zeros(1), 2, 2
+        )
+        output = backend.select_for_rows(logits, metadata, (0, 0))
+        assert output.valid_mask.tolist() == [[True, False], [True, True]]
+        assert output.token_ids[:, 0].tolist() == [221, 101]
+        assert output.logprobs[0, 1] == INVALID_LOGIT
+        assert output.logprobs[0, 0] < -7.99
+        assert output.logprobs[1, 0] > -0.32
+        assert output.logprobs[:, 0].argmax().item() == 1
+    finally:
+        backend.close()
+
+
+def _near_tie_logits(temperature: float) -> torch.Tensor:
+    full = torch.full((2, 512), -20.0)
+    if temperature == 1.1:
+        # The equal 1/4 gaps straddle a power of two after division.
+        full[0, [221, 101]] = torch.tensor([35.25, 35.0])
+        full[1, [101, 221, 211]] = torch.tensor([35.5, 35.25, 21.25])
+    elif temperature == 0.03:
+        # The top two logits in each row differ by exactly 1/16. Scaling
+        # before centering rounds the two gaps in opposite directions.
+        full[0, [221, 101]] = torch.tensor([1.0, 0.9375])
+        full[1, [101, 221, 211]] = torch.tensor([16.0, 15.9375, 15.625])
+    else:
+        # Two tied maxima per row. Only parent 1 has extra mass on 211.
+        full[0, [221, 101]] = 8.0
+        full[1, [101, 221]] = 16.0
+        full[1, 211] = 15.875
+    return full
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.0125, 0.03, 1.1])  # type: ignore[misc]
+def test_temperature_preserves_parent_ranking(compact: bool, temperature: float) -> None:
+    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+
+    backend = AscendConstraintBackend(
+        _table(), device=torch.device("cpu"), max_top_k=2, max_rows=2, op=_fused_candidate_set_op
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        logits, window = _stage_logits(_near_tie_logits(temperature).bfloat16(), backend, 2)
+        temperatures = torch.tensor([temperature])
+        prefixes = torch.tensor([[53, 137, 0], [11, 7, 0]], dtype=torch.int32)
+        metadata = ConstraintMetadata(prefixes, temperatures, 2, 2)
+        output = backend.select_for_rows(logits, metadata, (0, 0))
+        expected = SIDReference(_ROOTS, depth=3, vocab_size=512).select(
+            window, temperatures, (0, 0), [(53, 137), (11, 7)], 2
+        )
+        assert output.token_ids[:, 0].tolist() == [221, 101]
+        previous = BeamState(
+            prefixes[None, :, :2].contiguous(),
+            torch.zeros(1, 2),
+            torch.tensor([[[0, 0], [0, 1]]]),
+            torch.ones(1, 2, dtype=torch.bool),
+        )
+        state, parents = advance_beams(
+            previous,
+            output.token_ids,
+            output.logprobs,
+            output.valid_mask,
+            batch_size=1,
+            output_width=2,
+        )
+        assert state.sequences[0, :, -1].tolist() == [221, 101]
+        assert parents[0].tolist() == [0, 1]
+        assert output.logprobs[:, 0].argmax().item() == expected.logprobs[:, 0].argmax().item() == 0
+        torch.testing.assert_close(output.logprobs[:, 0], expected.logprobs[:, 0])
+    finally:
+        backend.close()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.03, 1.1])  # type: ignore[misc]
+def test_temperature_xllm_winner_matches_fp64(
+    dtype: torch.dtype, compact: bool, temperature: float
+) -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.ops.xllm_beam import select_xllm_beams
+
+    device = torch.device("npu:0")
+    width = 128
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=width, max_rows=width, dtype=dtype
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        logits, window = _stage_logits(_near_tie_logits(temperature).to(dtype), backend, 2)
+        temps = torch.tensor([temperature])
+        reference = SIDReference(_ROOTS, depth=3, vocab_size=512).select(
+            window, temps, (0, 0), [(53, 137), (11, 7)], width
+        )
+        order = reference.logprobs[:, 0].argsort(descending=True)
+        assert order.tolist() == [0, 1]
+        prefixes = torch.zeros((width, 3), dtype=torch.int32)
+        prefixes[:2, :2] = torch.tensor([[53, 137], [11, 7]])
+        prefixes = prefixes.to(device)
+        output = backend.select_for_rows(
+            torch.nn.functional.pad(logits, (0, 0, 0, width - 2)).to(device),
+            ConstraintMetadata(prefixes, temps.to(device), 2, width),
+            (0,) * width,
+        )
+        scores = torch.full((1, width), -torch.inf, device=device)
+        scores[:, :2] = 0
+        previous = BeamState(
+            prefixes[None, :, :2].contiguous(), scores, None, torch.isfinite(scores)
+        )
+        decision = select_xllm_beams(
+            previous,
+            output.token_ids,
+            output.logprobs,
+            output.valid_mask,
+            is_last=True,
+            track_parents=False,
+        )
+        assert decision.parent_indices[0, :2].cpu().tolist() == order.tolist()
+        assert decision.state.sequences[0, :2, -1].cpu().tolist() == [221, 101]
+    finally:
+        backend.close()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_compact_prefix_translation_with_invalid_global_ids() -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import local_prefixes
+
+    prefixes = torch.tensor(
+        [[0, 3, 99], [1, 0, 99], [-1, 4, 99], [2**31 - 1, -(2**31), 99]],
+        dtype=torch.int32,
+        device="npu:0",
+    )
+    first = torch.tensor([1, 127, 2, 0], dtype=torch.int32, device="npu:0")
+    second = torch.tensor([2, 0, 127, 1], dtype=torch.int32, device="npu:0")
+    expected = torch.tensor(
+        [[1, 1, 0], [127, 2, 0], [127, 127, 0], [127, 127, 0]], dtype=torch.int32
+    )
+    for step in (2, 1):
+        expected[:, step:] = 0
+        actual = local_prefixes(prefixes, (first, second), 127, step)
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("k", [1, 128])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.03, 1.1])  # type: ignore[misc]
+def test_wide_window_includes_every_tile_and_excludes_padding(k: int, temperature: float) -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+
+    width = 16387
+    values = torch.full((8, width + 13), torch.nan)
+    values[:, :width] = -20
+    values[:2, :512] = _near_tie_logits(temperature)
+    values[2, :width] = -torch.inf
+    values[3, width - 1] = torch.inf
+    values[4, width - 1] = torch.nan
+    values[5, [0, width - 1]] = 1.0
+    values[6, :width] = torch.linspace(-5.0, 5.0, width)
+    values[7, [0, width - 1]] = torch.tensor([-3e38, 3e38])
+    ids = torch.arange(k, dtype=torch.int32).repeat(8, 1)
+    ids[:, 0] = torch.tensor([221, 101, 0, 0, 0, 0, width - 1, 0])
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    if k > 1:
+        mask[:, -1] = False
+        ids[:, 1:3] = torch.tensor([-1, width])
+    temps = torch.tensor([temperature, temperature, 0.0, 0.0, 1.0, 0.0, 2.0, 3e38])
+    device = torch.device("npu:0")
+    actual = score_wide_candidates(
+        values.to(device)[:, :width], ids.to(device), mask.to(device), temps.to(device)
+    ).cpu()
+    expected = values[:, :width].double() / temps.masked_fill(temps == 0, 1)[:, None]
+    expected = expected.log_softmax(1).gather(1, ids.long().clamp(0, width - 1)).float()
+    expected[2] = -torch.inf
+    expected.masked_fill_(~mask | (ids < 0) | (ids >= width), INVALID_LOGIT)
+    torch.testing.assert_close(actual, expected, equal_nan=True, atol=2e-5, rtol=2e-5)
+    assert actual[0, 0] > actual[1, 0]
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("k", [7, 128, 256])  # type: ignore[misc]
+def test_compact_scores_match_shared_window_on_npu(k: int) -> None:
+    require_npu()
+    from vllm_gr.constraints.scoring import score_selected_tokens
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_compact_candidates
+
+    device = torch.device("npu:0")
+    # Non-power-of-two width and poisoned alignment padding. Only the first
+    # slot is legal for the two low-temperature parents with tied maxima.
+    width = 5259
+    logits = torch.full((6, 5376), -20.0)
+    logits[:, width:] = torch.nan
+    logits[0, :2] = 8.0
+    logits[1, :3] = torch.tensor([16.0, 16.0, 15.875])
+    logits[2, :width] = -torch.inf
+    logits[3, width - 1] = torch.inf
+    logits[4, width - 1] = torch.nan
+    logits[5, 0] = -torch.inf
+    window = logits.to(device)[:, :width]
+    temps = torch.tensor([0.0125, 0.0125, 0, 1, 0, 0.5], device=device)
+    ids = torch.arange(k, dtype=torch.int32).repeat(6, 1)
+    ids[:, 1:4] = torch.tensor([width - 1, -1, width], dtype=torch.int32)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    mask[:2, 1:] = False
+    mask[:, -1] = False
+    stage = torch.arange(width, dtype=torch.int64) * 2 + 11
+    tokens, scores = score_compact_candidates(
+        window, ids.to(device), mask.to(device), temps, stage.to(device)
+    )
+    expected = score_selected_tokens(window, ids.to(device), mask.to(device), temps)
+    mapped = stage[ids.long().clamp(0, width - 1)].int()
+    torch.testing.assert_close(tokens.cpu(), mapped.masked_fill(~mask, 0))
+    actual = scores.cpu()
+    torch.testing.assert_close(actual, expected.cpu(), atol=0, rtol=0, equal_nan=True)
+    assert actual[0, 0] > actual[1, 0]
+    assert torch.isneginf(actual[2, 0]) and torch.isneginf(actual[5, 0])
+    assert torch.isnan(actual[3:5, 0]).all()
+    assert (actual[:, 2:4] == INVALID_LOGIT).all()
+    assert (actual[:, -1] == INVALID_LOGIT).all()
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 @pytest.mark.parametrize("k", [1, 4])  # type: ignore[misc]
-def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k: int) -> None:
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+def test_real_constraint_backend_matches_shared_window_oracle(
+    dtype: torch.dtype, k: int, compact: bool
+) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
@@ -409,12 +686,14 @@ def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k:
     prefixes = torch.tensor([[11, 7, 0], [11, 7, 0]], dtype=torch.int32)
     temperatures = torch.tensor([0.5, 1.0])
     row = torch.arange(512, dtype=torch.float32) / 64
-    logits = torch.stack((row, -row)).to(dtype)
+    full = torch.stack((row, -row)).to(dtype)
     roots = (0, 1)
     reference = SIDReference(_ROOTS, depth=3, vocab_size=512)
     try:
-        backend.prepare_stage_vocab(False)
+        backend.prepare_stage_vocab(compact)
+        assert (backend.stage_vocab is not None) is compact
         for step in range(3):
+            logits, window = _stage_logits(full, backend, step)
             result = backend.select_for_rows(
                 logits.to(device),
                 ConstraintMetadata(
@@ -427,7 +706,7 @@ def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k:
                 roots,
             )
             expected = reference.select(
-                logits, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], k
+                window, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], k
             )
             mask = expected.valid_mask
             torch.testing.assert_close(result.valid_mask.cpu(), mask)

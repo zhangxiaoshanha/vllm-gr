@@ -16,6 +16,29 @@ import torch
 INVALID_LOGIT = -1.0e20
 
 
+def center_and_scale(
+    values: torch.Tensor, maxima: torch.Tensor, divisors: torch.Tensor
+) -> torch.Tensor:
+    """Center FP32 rows before dividing, without mutating the caller's logits."""
+    shift = torch.where(torch.isfinite(maxima), maxima, 0.0)
+    # Dividing logits separately can round equal gaps differently across parents.
+    # For T > 1, halve both operands and T by the same power of two so even
+    # opposite FP32 extremes have a representable difference. Reuse one buffer.
+    factor = torch.where(divisors > 1, 0.5, 1.0)
+    return (values * factor).sub_(shift * factor).div_(divisors * factor)
+
+
+def window_log_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 log probabilities and the original maxima for empty-row handling."""
+    values = logits.float()
+    maxima = values.amax(dim=1, keepdim=True)
+    divisors = torch.where(temperatures == 0, 1.0, temperatures).reshape(-1, 1)
+    scaled = center_and_scale(values, maxima, divisors)
+    return scaled.log_softmax(dim=1), maxima
+
+
 def score_selected_tokens(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
@@ -51,44 +74,18 @@ def score_selected_tokens(
     row_temperatures = temperatures.to(device=logits.device, dtype=torch.float32).reshape(-1)
     if row_temperatures.numel() == 0:
         row_temperatures = torch.ones(logits.shape[0], dtype=torch.float32, device=logits.device)
-    elif row_temperatures.numel() == 1:
-        row_temperatures = row_temperatures.expand(logits.shape[0])
-    divisors = torch.where(
-        row_temperatures == 0,
-        torch.ones_like(row_temperatures),
-        row_temperatures,
-    )
 
-    # Score the FP32 window as-is: NaN logits intentionally stay non-finite so
-    # a poisoned window surfaces the engine's protocol error (NaN logprobs ->
-    # beam_device_error), matching the fused CUDA kernel.  The per-row division
-    # stays fused inside logsumexp's reduction kernel, avoiding a materialized
-    # copy+div of the divided window.
-    row_logits = logits.float()
     local_ids = token_ids.to(torch.long) - vocab_offset
     safe_local_ids = local_ids.clamp(0, logits.shape[1] - 1)
-    selected_scores = row_logits.gather(1, safe_local_ids) / divisors[:, None]
-    log_denominators = torch.logsumexp(row_logits / divisors[:, None], dim=1, keepdim=True)
-    # Non-finite denominators: an all-(-inf) window is the "no viable
-    # candidate" sentinel and clamps to zero (matching the fused kernel), while
-    # a +inf logsumexp only arises from a +inf window element and must surface
-    # as NaN just like NaN does, exactly as the fused kernel emits for +inf
-    # (see test_cuda_inf_window_surfaces_device_error_signal).
-    log_denominators = torch.where(
-        log_denominators == float("-inf"),
-        torch.zeros_like(log_denominators),
-        log_denominators,
-    )
-    log_denominators = torch.where(
-        log_denominators == float("inf"),
-        torch.full_like(log_denominators, float("nan")),
-        log_denominators,
-    )
-    selected_logprobs = selected_scores - log_denominators
+    logprobs, maxima = window_log_softmax(logits, row_temperatures)
+    selected_logprobs = logprobs.gather(1, safe_local_ids)
+    # Only an all-negative-infinity row means no viable token. Preserve NaNs
+    # from a NaN or +inf anywhere in the window as the beam error signal.
+    selected_logprobs.masked_fill_(maxima == -torch.inf, -torch.inf)
 
     in_window = local_ids.ge(0) & local_ids.lt(logits.shape[1])
     selected_logprobs.masked_fill_(~(valid_mask & in_window), invalid_logprob)
     return selected_logprobs
 
 
-__all__ = ["INVALID_LOGIT", "score_selected_tokens"]
+__all__ = ["INVALID_LOGIT", "center_and_scale", "score_selected_tokens", "window_log_softmax"]

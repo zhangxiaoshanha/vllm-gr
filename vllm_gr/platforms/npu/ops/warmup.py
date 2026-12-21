@@ -83,16 +83,19 @@ def _profile_constraint_selection(runner, backend) -> None:
     prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
-    metadata = ConstraintMetadata(prefixes, temperatures, 0, k)
-    # Online Trie replacement can widen the projection or restore the full
-    # LM head. Profile that upper bound as well as the active compact path.
-    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype)]
+    # A reload can restore the full head. A compact stage can still peak
+    # higher when it uses dense scoring and the full vocabulary uses tiles.
+    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, 1)]
     projection = backend.stage_projection
     if projection is not None:
-        shapes.append((projection.vocab_size, projection.dtype))
-    for vocab, dtype in shapes:
+        shapes.append(
+            (projection.vocab_size, projection.dtype, len(backend.stage_vocab.stage_token_ids))
+        )
+    for vocab, dtype, steps in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        backend.select_for_rows(logits, metadata, (0,) * rows)
+        for step in range(steps):
+            metadata = ConstraintMetadata(prefixes, temperatures, step, k)
+            backend.select_for_rows(logits, metadata, (0,) * rows)
         del logits
 
 
@@ -115,7 +118,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
         rows = batch * input_width
         logits = None
         if runner.candidate_workspace is None:
-            # The full-capacity constraint selection was profiled once above.
+            # Constraint selection was already profiled at full capacity.
             selected = ConstraintOutput(
                 torch.zeros((rows, candidates), dtype=torch.int32, device=device),
                 torch.zeros((rows, candidates), dtype=torch.float32, device=device),

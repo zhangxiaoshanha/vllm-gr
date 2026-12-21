@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from .acl_graph import AscendGraphManager
     from .attention import AscendAttentionMetadata, BeamDecodeMetadata
     from .beam_runner import AscendBeamExecution
+    from .input_batch import EagerInputBatch
     from .ops.beam_kernel import BeamAdvanceWorkspace
     from .ops.candidate_topk import CandidateWorkspace
 
@@ -497,6 +498,34 @@ class AscendModelRunner:
         host = np.fromiter(values, dtype=np_dtype, count=len(values))
         return torch.from_numpy(host).to(self.device)
 
+    def _upload_batch(self, batch: EagerInputBatch, logits_indices: tuple[int, ...]):
+        """Upload Prefill inputs together, preserving native and logical row order."""
+        n = len(batch.token_ids)
+        rows = len(batch.req_ids)
+        cols = max(map(len, batch.block_tables))
+        # Token IDs, positions and last-token indices are int64. Store the
+        # int32 slots and zero-padded page table in the remaining whole words.
+        split = 2 * n + rows
+        host = np.zeros(split + (n + rows * cols + 1) // 2, dtype=np.int64)
+        host[:n] = batch.token_ids
+        host[n : 2 * n] = batch.positions
+        host[2 * n : split] = logits_indices
+        tail = host[split:].view(np.int32)
+        tail[:n] = batch.slot_mapping
+        table = tail[n : n + rows * cols].reshape(rows, cols)
+        for i, pages in enumerate(batch.block_tables):
+            table[i, : len(pages)] = pages
+
+        packed = torch.from_numpy(host).to(self.device)
+        words = packed[split:].view(torch.int32)
+        return (
+            packed[:n],
+            packed[n : 2 * n],
+            packed[2 * n : split],
+            words[:n],
+            words[n : n + rows * cols].view(rows, cols),
+        )
+
     def _forward(
         self,
         token_ids: HostVector | torch.Tensor,
@@ -505,6 +534,7 @@ class AscendModelRunner:
         metadata: AscendAttentionMetadata | BeamDecodeMetadata,
         *,
         logits_projection=None,
+        device_logits_indices: torch.Tensor | None = None,
         user_kv_prefill_tokens=None,
         require_full_decode=False,
     ) -> torch.Tensor:
@@ -527,9 +557,9 @@ class AscendModelRunner:
         all_rows = len(logits_indices) == len(input_ids) and all(
             row == i for i, row in enumerate(logits_indices)
         )
-        indices = (
-            None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
-        )
+        indices = None if all_rows else device_logits_indices
+        if not all_rows and indices is None:
+            indices = torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = None
             if (
@@ -587,13 +617,18 @@ class AscendModelRunner:
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
         states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
-        if output_request_ids is not None and output_request_ids != batch.req_ids:
-            if len(output_request_ids) != len(batch.req_ids) or set(output_request_ids) != set(
-                batch.req_ids
-            ):
+        req_ids = batch.req_ids
+        logits_indices = batch.logits_indices
+        if output_request_ids is not None and output_request_ids != req_ids:
+            if len(output_request_ids) != len(req_ids) or set(output_request_ids) != set(req_ids):
                 raise ValueError(
                     "Output request IDs must be a permutation of scheduled request IDs"
                 )
+            # Pack last-token indices in logical Beam order. The page table
+            # and model inputs must stay in the native scheduler's order.
+            indices_by_request = dict(zip(req_ids, logits_indices, strict=True))
+            logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
+            req_ids = output_request_ids
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         user_kv_prefill_tokens = None
@@ -613,33 +648,20 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
-        max_blocks = max(map(len, batch.block_tables))
-        block_table = torch.tensor(
-            [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables],
-            dtype=torch.int32,
-            device=self.device,
-        )
+        tokens, positions, indices, slots, block_table = self._upload_batch(batch, logits_indices)
         if prepare_prefix_table is not None:
-            # The native Prefill table is already uploaded and maps the same
-            # complete prompt pages that the following Beam Decode consumes.
+            # The native Prefill table maps the same complete prompt pages
+            # that the following Beam Decode consumes.
             prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
-        slots = self._upload_ints(batch.slot_mapping, torch.int32)
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
-        req_ids = batch.req_ids
-        logits_indices = batch.logits_indices
-        if output_request_ids is not None and output_request_ids != req_ids:
-            # Select last hidden rows directly in logical Beam request order,
-            # instead of transferring/gathering a second index after forward.
-            indices_by_request = dict(zip(req_ids, logits_indices, strict=True))
-            logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
-            req_ids = output_request_ids
         logits = self._forward(
-            batch.token_ids,
-            batch.positions,
+            tokens,
+            positions,
             logits_indices,
             metadata,
+            device_logits_indices=indices,
             logits_projection=logits_projection,
             user_kv_prefill_tokens=user_kv_prefill_tokens,
         )

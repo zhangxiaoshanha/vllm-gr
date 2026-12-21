@@ -98,8 +98,22 @@ The [NPU backend](../../../vllm_gr/platforms/npu/candidates.py) groups
 contiguous rows with the same selector and invokes `rec_constrained_topk` on
 their table. The worker path uses `select_for_rows` with one host Trie ID per
 physical row, which avoids a device readback and keeps the call capture-safe.
-Selection runs outside the captured model forward. Scores are normalized over
-legal candidates at the current prefix.
+Selection runs outside the captured model forward. The fused operator selects
+legal IDs and returns prefix-local scores. The native Ascend backend recomputes
+FP32 log probabilities over the shared logits window before comparing
+children from different parents. This preserves the
+model's confidence even when a prefix has only one legal continuation.
+The scorer subtracts the finite row maximum before temperature division
+so that rounding each logit separately cannot reverse close parent scores.
+Above temperature one, it halves both operands and the temperature to
+keep the difference of opposite FP32 extremes representable.
+For windows wider than 8,192 tokens, it sums exponentials in tiles of 4,096
+and computes log probabilities only for the selected IDs. Each tile
+contributes to the same per-row denominator.
+
+For compact heads the window includes all tokens projected at this stage
+across all roots. The backend excludes alignment padding and maps local IDs
+to global IDs after scoring.
 
 ### MLU
 
@@ -107,10 +121,7 @@ The [MLU backend](../../../vllm_gr/constraints/mlu_backend.py) runs the
 three-stage selection in eager PyTorch on a single `constraint_table_v1` Trie.
 MLU Beam uses full-vocabulary logits without LM-head slicing. The Trie limits
 which tokens can enter Top-K, but `score_selected_tokens()` computes their log
-probabilities using the logsumexp over the entire vocabulary. Ascend instead
-normalizes each row over the legal continuations of its current prefix. This
-can change both cumulative scores and rankings across parent beams, even when
-the legal tokens are identical on both platforms.
+probabilities using the logsumexp over the entire vocabulary.
 
 Each row is padded to the larger of `K` and the maximum branching factor of
 any prefix at that stage of the Trie. The selector masks padding, stably sorts
@@ -122,9 +133,8 @@ not just the number of children of the active prefixes.
 ### CPU
 
 The [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) is a host-table
-backend that follows the shared full-window scoring contract. It is not a
-reference for NPU log probabilities, because the fused NPU operator normalizes
-over the legal candidate set.
+backend that follows the shared full-window scoring contract. It provides
+reference scores when the device backend uses the same logits window.
 
 ## Reload and retention
 
@@ -138,7 +148,7 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | --- | --- |
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
-| [Ascend candidate tests](../../../tests/ascend/test_candidates.py) | Per-row Trie selection, grouped dispatch and legal-set scores. |
+| [Ascend candidate tests](../../../tests/ascend/test_candidates.py) | Per-row Trie selection, grouped dispatch and shared-window scores. |
 
 ## Source map
 

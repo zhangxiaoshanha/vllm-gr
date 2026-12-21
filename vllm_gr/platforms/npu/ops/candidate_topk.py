@@ -43,11 +43,11 @@ def _mask_raw(
 @triton.jit
 def _scale(raw, max_raw, temp):
     temp = tl.where(temp == 0, 1.0, temp)
-    large = tl.maximum(temp, 1.0)
-    small = tl.minimum(temp, 1.0)
     max_raw = tl.where((max_raw == max_raw) & (tl.abs(max_raw) < float("inf")), max_raw, 0.0)
-    centered = raw / large - max_raw / large
-    return tl.where(centered == 0, 0.0, centered / small)
+    # Match center_and_scale for both the tiled denominator and selected logits.
+    factor = tl.where(temp > 1.0, 0.5, 1.0)
+    centered = raw * factor - max_raw * factor
+    return tl.where(centered == 0, 0.0, centered / (temp * factor))
 
 
 @triton.jit
@@ -65,6 +65,7 @@ def _normalizer_sum(
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
     CORES: tl.constexpr,
+    IGNORE_NONFINITE: tl.constexpr = True,
 ):
     pid = tl.program_id(0)
     local = tl.arange(0, BLOCK)
@@ -75,7 +76,10 @@ def _normalizer_sum(
         raw = tl.load(
             logits + row * STRIDE_R + col * STRIDE_V, mask=col < VOCAB, other=-float("inf")
         ).to(tl.float32)
-        raw = tl.where((raw == raw) & (tl.abs(raw) < float("inf")), raw, -float("inf"))
+        # Unconstrained selection drops non-finite values. A poisoned
+        # constraint window must instead propagate the beam error signal.
+        if IGNORE_NONFINITE:
+            raw = tl.where((raw == raw) & (tl.abs(raw) < float("inf")), raw, -float("inf"))
         temp = tl.load(temperatures + row * TEMP_STRIDE).to(tl.float32)
         max_raw = tl.load(selected_values + row * CANDIDATES)
         scaled = _scale(raw, max_raw, temp)

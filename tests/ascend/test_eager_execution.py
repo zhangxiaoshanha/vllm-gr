@@ -578,6 +578,35 @@ def test_bulk_prefill_upload_reuses_host_arrays(native_attention: SimpleNamespac
         torch.testing.assert_close(actual, expected)
 
 
+def test_packed_prefill_preserves_native_pages_and_logical_indices(
+    native_attention: SimpleNamespace,
+) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    # One cached page, unequal table widths, an odd slot count and reversed
+    # logical request order exercise every boundary in the packed upload.
+    _, batch = prepare_input_batch(
+        {},
+        frame(
+            new=[new_request("a", list(range(130)), 128, [5, 2]), new_request("b", [42], 0, [3])],
+            counts={"a": 2, "b": 1},
+        ),
+        {},
+        block_size=128,
+        num_blocks=6,
+    )
+    tensors = runner._upload_batch(batch, (2, 1))
+    expected = (
+        torch.tensor([128, 129, 42]),
+        torch.tensor([128, 129, 0]),
+        torch.tensor([2, 1]),
+        torch.tensor([256, 257, 384], dtype=torch.int32),
+        torch.tensor([[5, 2], [3, 0]], dtype=torch.int32),
+    )
+    torch.testing.assert_close(tensors, expected)
+    assert len({t.untyped_storage().data_ptr() for t in tensors}) == 1
+    assert all(t.is_contiguous() for t in tensors)
+
+
 def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> None:
     cache = make_cache(native_attention)
     tensor = cache.caches["layer"]
