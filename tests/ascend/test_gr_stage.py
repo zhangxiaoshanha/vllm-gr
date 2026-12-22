@@ -590,7 +590,7 @@ def test_trie_native_eager_dispatch(
     config = SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
-            get_vocab_size=lambda: 16, dtype=torch.float16, enforce_eager=False
+            get_vocab_size=lambda: 16, dtype=torch.float16, head_dtype=None, enforce_eager=False
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
     )
