@@ -642,7 +642,13 @@ def test_trie_native_eager_dispatch(
                     expected = beams.sequences[:, :, :step] + offset
                     assert torch.equal(history[:, :, :step][valid], expected[valid])
                 history[:, :, step].copy_(tokens.reshape(2, 4) + offset)
-        return torch.zeros(len(logits_indices), 16)
+        logits = torch.zeros(len(logits_indices), 16)
+        if isinstance(metadata, native.BeamDecodeMetadata) and metadata.decode_step == 2:
+            # Force a nontrivial reorder independently of the parents' legal counts.
+            for root, catalog in enumerate(paths):
+                for rank, index in enumerate((3, 2, 0)):
+                    logits[root * 4 : (root + 1) * 4, catalog[index][3]] = 3 - rank
+        return logits
 
     runner._forward = forward
     runner.beam_execution._copy_terminal = lambda packed: (
@@ -706,9 +712,11 @@ def test_trie_native_eager_dispatch(
                     paths[root][i] for i in (3, 2, 0)
                 ]
                 assert [seq.cumulative_logprob for seq in item.sequences] == pytest.approx(
-                    np.log([0.5, 0.25, 0.125])
+                    np.array([3, 2, 1])
+                    - np.log(13 + np.exp([3, 2, 1]).sum())
+                    - (depth - 1) * np.log(16)
                 )
-                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 0) + (0,) * (depth - 4)
+                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 2) + (0,) * (depth - 4)
             runner.beam_execution.assert_drained()
     finally:
         runner.beam_execution.close()
