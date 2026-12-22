@@ -149,13 +149,13 @@ def test_trie_profile_covers_widest_root_at_each_step(
     device = torch.device("cpu")
     backend = AscendConstraintBackend(layout, device=device, max_rows=16, max_top_k=4)
     shapes = []
-    original = candidates.select_unconstrained_candidates
+    original = candidates._select_legal_columns
 
-    def observe(logits: torch.Tensor, temperatures: torch.Tensor, top_k: int) -> object:
+    def observe(logits: torch.Tensor, columns: torch.Tensor, top_k: int) -> object:
         shapes.append(tuple(logits.shape))
-        return original(logits, temperatures, top_k)
+        return original(logits, columns, top_k)
 
-    monkeypatch.setattr(candidates, "select_unconstrained_candidates", observe)
+    monkeypatch.setattr(candidates, "_select_legal_columns", observe)
     runner = SimpleNamespace(
         device=device,
         beam_execution=SimpleNamespace(gr_config=GRConfig(beam_max_width=4)),
