@@ -30,6 +30,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.layout.csr3 import csr3_table_set
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.scoring import center_and_scale, score_selected_tokens
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
@@ -366,27 +367,84 @@ def _resolve_constraint_op() -> ConstraintOp:
     return require_ops("rec_constrained_topk").rec_constrained_topk
 
 
+def _score_catalog(
+    window: torch.Tensor,
+    token_ids: torch.Tensor,
+    mask: torch.Tensor,
+    temperatures: torch.Tensor,
+    stage_ids: torch.Tensor | None = None,
+) -> ConstraintOutput:
+    """Score legal selections over the shared window before mapping local IDs."""
+    if stage_ids is not None:
+        window = window[:, : stage_ids.numel()]
+    scorer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+    scorer = score_selected_tokens
+    if window.device.type == "npu":
+        from .ops.catalog_scoring import (
+            MAX_WINDOW,
+            score_compact_candidates,
+            score_wide_candidates,
+        )
+
+        if window.shape[1] > MAX_WINDOW and window.stride(1) == 1:
+            scorer = score_wide_candidates
+        elif stage_ids is not None and 0 < window.shape[1] <= MAX_WINDOW:
+            tokens, scores = score_compact_candidates(
+                window, token_ids, mask, temperatures, stage_ids
+            )
+            return ConstraintOutput(tokens, scores, mask)
+    scores = scorer(window, token_ids, mask, temperatures)
+    if stage_ids is not None:
+        mapped = stage_ids[token_ids.long().clamp(0, stage_ids.numel() - 1)]
+        token_ids = torch.where(mask, mapped.to(torch.int32), 0).contiguous()
+    return ConstraintOutput(token_ids, scores, mask)
+
+
+def _select_trie(
+    logits: torch.Tensor,
+    metadata: ConstraintMetadata,
+    levels: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
+) -> ConstraintOutput:
+    """Walk the parent-gathered prefix on one root's device tables."""
+    rows = logits.shape[0]
+    nodes = torch.zeros(rows, dtype=torch.int32, device=logits.device)
+    live = torch.ones(rows, dtype=torch.bool, device=logits.device)
+    for step in range(metadata.current_step + 1):
+        offsets, tokens, columns = levels[step]
+        indices = offsets.index_select(0, nodes)[:, None] + columns
+        valid = live[:, None] & (indices < offsets.index_select(0, nodes + 1)[:, None])
+        indices = indices.masked_fill(~valid, 0)
+        ids = tokens.index_select(0, indices.flatten()).view_as(indices)
+        if step == metadata.current_step:
+            break
+        matches = valid & (ids == metadata.prefix_token_ids[:, step, None])
+        live = matches.any(dim=1)
+        nodes = indices.masked_fill(~matches, 0).amax(dim=1)
+    # Legal children restrict Top-K, not the probability denominator.
+    values = logits.gather(1, ids.long()).masked_fill(~valid, -torch.inf)
+    selected = select_unconstrained_candidates(values, metadata.temperatures, metadata.top_k)
+    mask = selected.valid_mask
+    columns = selected.token_ids.masked_fill(~mask, 0)
+    tokens = ids.gather(1, columns.long()).masked_fill(~mask, 0)
+    return _score_catalog(logits, tokens, mask, metadata.temperatures)
+
+
 class AscendConstraintBackend:
-    """Own canonical root tables and dispatch xllm's legal-set Top-K."""
+    """Own per-root tables, readiness and legal-set selection."""
 
     def __init__(
         self,
-        table: ConstraintTable,
+        table: ConstraintTable | TrieLayout,
         *,
         device: torch.device,
         max_top_k: int,
         max_rows: int,
         op: ConstraintOp | None = None,
         dtype: torch.dtype = torch.float32,
+        defer_readiness: bool = False,
     ) -> None:
         if not 1 <= max_top_k <= MAX_CONSTRAINED_TOP_K or max_rows < 1:
             raise ValueError("unsupported Ascend constraint capacity")
-        vocab = table.metadata.vocab_size
-        for root in range(table.metadata.trie_count):
-            last = (root + 1) * vocab - 1
-            if table.prefix1_offsets[last] != table.prefix1_offsets[last + 1]:
-                raise ValueError("xllm does not support an active prefix at vocab_size - 1")
-        self._op: ConstraintOp | None = op if op is not None else _resolve_constraint_op()
         device_bytes = 0
 
         def upload(array: NDArray[Any]) -> torch.Tensor:
@@ -395,19 +453,47 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
-        self._root_tables = tuple(
-            tuple(upload(array) for array in npu_trie_arrays(table, root))
-            for root in range(table.metadata.trie_count)
-        )
-
-        # The shared loader has no runner-specific plan options. Defer
-        # compact-table preparation until the pre-publication runner hook.
-        def build_stage_vocab() -> tuple[ConstraintStageVocabulary | None, int]:
-            return _build_constraint_stage_vocab(table, upload), device_bytes
-
+        self._chunk = max_rows
+        self._op: ConstraintOp | None = None
+        self._root_tables: tuple[tuple[torch.Tensor, ...], ...] = ()
+        self._trie_levels: list[tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...]] = []
         self._build_stage_vocab: (
             Callable[[], tuple[ConstraintStageVocabulary | None, int]] | None
-        ) = build_stage_vocab
+        ) = None
+        # Legacy tables use a full-vocabulary probe at step zero.
+        self.profile_roots: tuple[int, ...] = (0,)
+        if isinstance(table, TrieLayout):
+            meta = table.meta
+            widest = max(meta.max_degrees)
+            self._chunk = min(max_rows, max(1, (1 << 20) // widest))
+            columns = upload(np.arange(widest, dtype=np.int32))
+            roots = [0] * meta.depth
+            for root in range(meta.trie_count):
+                levels = []
+                for step, (offsets, tokens) in enumerate(table.table_set(root)):
+                    degree = int(np.diff(offsets).max())
+                    if degree == meta.max_degrees[step]:
+                        roots[step] = root
+                    levels.append((upload(offsets), upload(tokens), columns[:degree]))
+                self._trie_levels.append(tuple(levels))
+            self.profile_roots = tuple(roots)
+        else:
+            vocab = table.metadata.vocab_size
+            for root in range(table.metadata.trie_count):
+                last = (root + 1) * vocab - 1
+                if table.prefix1_offsets[last] != table.prefix1_offsets[last + 1]:
+                    raise ValueError("xllm does not support an active prefix at vocab_size - 1")
+            self._op = op if op is not None else _resolve_constraint_op()
+            self._root_tables = tuple(
+                tuple(upload(array) for array in npu_trie_arrays(table, root))
+                for root in range(table.metadata.trie_count)
+            )
+
+            # Only the existing three-stage operator accepts compact tables.
+            def build_stage_vocab() -> tuple[ConstraintStageVocabulary | None, int]:
+                return _build_constraint_stage_vocab(table, upload), device_bytes
+
+            self._build_stage_vocab = build_stage_vocab
         self._stage_vocab: ConstraintStageVocabulary | None = None
         self._stage_projection: StageProjection | None = None
         self._info = ConstraintBackendInfo(
@@ -417,7 +503,7 @@ class AscendConstraintBackend:
             max_rows=max_rows,
             host_memory_bytes=0,
             device_memory_bytes=device_bytes,
-            capabilities=Capabilities(fixed_output=True, host_routing=True),
+            capabilities=Capabilities(fixed_output=not self._trie_levels, host_routing=True),
         )
         self._state = BackendState.INITIALIZING
         self._device = device
@@ -427,16 +513,27 @@ class AscendConstraintBackend:
             for root in range(table.metadata.trie_count)
             for case in readiness_cases(table, max_top_k, root)
         )
-        try:
-            self._verify()
-        except BaseException:
-            self.close()
-            raise
+        if not defer_readiness:
+            try:
+                self.verify()
+            except BaseException:
+                self.close()
+                raise
+
+    def verify(self) -> None:
+        """Run the initial probe once, after the factory drops its host layout."""
+        if self._state is not BackendState.INITIALIZING:
+            raise RuntimeError("Ascend readiness requires an initializing backend")
+        self._verify()
+        if self._trie_levels:
+            self._readiness_cases = ()
         self._state = BackendState.READY
 
     def prepare_stage_vocab(self, enabled: bool) -> None:
         if self.state is not BackendState.READY:
             raise RuntimeError("Ascend constraint backend is not ready")
+        if enabled and self._trie_levels:
+            raise ValueError("Trie layout requires the full LM head")
         build, self._build_stage_vocab = self._build_stage_vocab, None
         if enabled and build is not None:
             self._state = BackendState.INITIALIZING
@@ -501,6 +598,11 @@ class AscendConstraintBackend:
     def _invoke(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, root: int
     ) -> ConstraintOutput:
+        if self._trie_levels:
+            levels = self._trie_levels[root]
+            if logits.device != levels[0][0].device:
+                raise ValueError("Trie tables and logits must be on the same device")
+            return _select_trie(logits, metadata, levels)
         if self._op is None:
             raise RuntimeError("Ascend constraint backend is closed")
         tables = self._root_tables[root]
@@ -547,32 +649,8 @@ class AscendConstraintBackend:
         output = build_constraint_output(
             token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k
         )
-        # xLLM selects legal tokens but normalizes each prefix independently.
-        # Score local IDs over the shared, unpadded window before global remapping.
-        window = op_logits
-        if stage_vocab is not None:
-            stage_ids = stage_vocab.stage_token_ids[metadata.current_step]
-            window = window[:, : stage_ids.numel()]
-        scorer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
-        scorer = score_selected_tokens
-        if logits.device.type == "npu":
-            from .ops.catalog_scoring import (
-                MAX_WINDOW,
-                score_compact_candidates,
-                score_wide_candidates,
-            )
-
-            if window.shape[1] > MAX_WINDOW and window.stride(1) == 1:
-                scorer = score_wide_candidates
-            elif stage_vocab is not None and 0 < window.shape[1] <= MAX_WINDOW:
-                token_ids, scores = score_compact_candidates(
-                    window, output.token_ids, mask, metadata.temperatures, stage_ids
-                )
-                return ConstraintOutput(token_ids, scores, mask)
-        scores = scorer(window, token_ids, mask, metadata.temperatures)
-        if stage_vocab is not None:
-            token_ids = stage_vocab.global_tokens(output.token_ids, mask, metadata.current_step)
-        return ConstraintOutput(token_ids, scores, mask)
+        stage_ids = stage_vocab.stage_token_ids[metadata.current_step] if stage_vocab else None
+        return _score_catalog(op_logits, output.token_ids, mask, metadata.temperatures, stage_ids)
 
     def _select_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]
@@ -581,7 +659,8 @@ class AscendConstraintBackend:
         start = 0
         while start < len(roots):
             stop = start + 1
-            while stop < len(roots) and roots[stop] == roots[start]:
+            limit = min(len(roots), start + self._chunk)
+            while stop < limit and roots[stop] == roots[start]:
                 stop += 1
             temperatures = metadata.temperatures
             part = replace(
@@ -637,6 +716,8 @@ class AscendConstraintBackend:
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
         if self.info.table_metadata.trie_count == 1:
+            if logits.shape[0] > self._chunk:
+                return self._select_rows(logits, metadata, (0,) * logits.shape[0])
             return self._invoke(logits, metadata, 0)
         assert metadata.trie_ids is not None
         roots = tuple(metadata.trie_ids.to(device="cpu").tolist())
@@ -669,6 +750,7 @@ class AscendConstraintBackend:
             self._stage_projection.close()
             self._stage_projection = None
         self._root_tables = ()
+        self._trie_levels.clear()
         self._build_stage_vocab = None
         self._stage_vocab = None
         self._op = None

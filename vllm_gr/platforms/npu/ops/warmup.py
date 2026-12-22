@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import ConstraintOutput, HostRoots, SelectionRequest
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
@@ -80,22 +80,23 @@ def _profile_constraint_selection(runner, backend) -> None:
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
     model = runner.vllm_config.model_config
     rows = backend.info.max_rows
-    prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+    depth = backend.info.table_metadata.depth
+    prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
-    # A reload can restore the full head. A compact stage can still peak
-    # higher when it uses dense scoring and the full vocabulary uses tiles.
-    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, 1)]
+    # Profile all Trie steps and every unpadded compact stage of legacy tables.
+    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, backend.profile_roots)]
     projection = backend.stage_projection
     if projection is not None:
-        shapes.append(
-            (projection.vocab_size, projection.dtype, len(backend.stage_vocab.stage_token_ids))
-        )
-    for vocab, dtype, steps in shapes:
+        roots = (0,) * len(backend.stage_vocab.stage_token_ids)
+        shapes.append((projection.vocab_size, projection.dtype, roots))
+    for vocab, dtype, roots in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        for step in range(steps):
-            metadata = ConstraintMetadata(prefixes, temperatures, step, k)
-            backend.select_for_rows(logits, metadata, (0,) * rows)
+        for stage, root in enumerate(roots):
+            backend.select_request(
+                logits,
+                SelectionRequest(prefixes, temperatures, stage, k, HostRoots((root,) * rows)),
+            )
         del logits
 
 

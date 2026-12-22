@@ -19,6 +19,7 @@ from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
     BackendState,
     ConstraintMetadata,
+    ConstraintOutput,
     HostRoots,
     SelectionRequest,
 )
@@ -448,6 +449,36 @@ def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
         assert output.logprobs[0, 0] < -7.99
         assert output.logprobs[1, 0] > -0.32
         assert output.logprobs[:, 0].argmax().item() == 1
+        if not compact:
+            _check_trie_parent_order(logits, metadata, output, compact)
+    finally:
+        backend.close()
+
+
+def _check_trie_parent_order(
+    logits: torch.Tensor, metadata: ConstraintMetadata, expected: ConstraintOutput, compact: bool
+) -> None:
+    from vllm_gr.constraints.layout.trie import TrieLayout
+
+    layout = TrieLayout.from_paths(
+        np.asarray(
+            sorted((root, *path) for root, paths in enumerate(_ROOTS) for path in paths),
+            dtype=np.int32,
+        ),
+        vocab_size=512,
+        tokenizer_digest="sha256:" + "a" * 64,
+        artifact_digest="sha256:" + "b" * 64,
+    )
+    backend = AscendConstraintBackend(layout, device=torch.device("cpu"), max_top_k=2, max_rows=2)
+    try:
+        backend.prepare_stage_vocab(compact)
+        actual = backend.select_for_rows(logits, metadata, (0, 0))
+        torch.testing.assert_close(actual.valid_mask, expected.valid_mask)
+        torch.testing.assert_close(
+            actual.token_ids[actual.valid_mask], expected.token_ids[expected.valid_mask]
+        )
+        torch.testing.assert_close(actual.logprobs, expected.logprobs)
+        assert actual.logprobs[:, 0].argmax().item() == 1
     finally:
         backend.close()
 
