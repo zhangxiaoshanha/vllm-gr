@@ -49,9 +49,11 @@ the entire prefix and root into one integer. The Ascend backend rebases the
 levels per root and reuses host routing, startup probes and version leases.
 For the Trie path the loader releases the host layout after upload and before
 the readiness probe. Full-batch profiling uses a root with the largest
-branching factor at each step. If any level's maximum changes, the worker
-repeats this probe before publishing the replacement. A smaller maximum can
-increase the number of rows processed together and raise peak memory use.
+branching factor at each step. Before publishing a replacement, the worker
+repeats this probe even when the maximum degrees are unchanged.
+For compact logits, each step also probes the widest root for each eligible
+selection path. A root can switch to the narrow kernel without changing the
+maximum degree or the padded projection width.
 The worker checks one real path per root at every depth using the same
 readiness checks as the three-token backend.
 
@@ -61,10 +63,9 @@ already follows the same gather as the Beam scores and suffix KV. There is
 no additional mutable node cache to reorder. A dead prefix remains masked
 even when a valid child has ID zero.
 
-For a fourth selection after `[1, 3, 4]`, only the successors of that entire
-prefix within the selected root participate. The selector masks padded
-columns before passing their logits to the native candidate kernel, then
-maps the resulting local indices back to vocabulary IDs. Only legal children can survive Top-K.
+At the fourth step after `[1, 3, 4]`, only children of that prefix in the
+selected root can survive Top-K. The selector ranks finite legal logits
+with a stable sort, breaking ties by the lower token ID.
 Scores use the shared logits window, including illegal continuations. With a
 compact head this is the union of stage tokens across roots, excluding alignment
 padding. Different parents are therefore compared over the same domain.
