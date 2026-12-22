@@ -186,6 +186,13 @@ The [online catalog replacement contract](../feature/weight_update.md#online-cat
 defines compatibility, version immutability, publication, and reclamation.
 The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constraints/versioned_table.py).
 
+Before publishing a new version, the native Ascend runner exercises the
+incoming full head or each compact stage at maximum Decode row capacity.
+Even with unchanged padding, shrinking a stage from 8,193 to 8,192 active
+tokens switches from tiled to dense scoring and can raise peak memory.
+The worker synchronizes before publication. If the probe fails, it closes
+the candidate and keeps the previous version active.
+
 ## Validation
 
 | Test | Coverage |

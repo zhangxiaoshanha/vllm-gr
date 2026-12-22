@@ -88,10 +88,6 @@ def prepare_constraint_backend(
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
-    if metadata.max_degrees and runner.beam_execution is not None:
-        from .ops.warmup import profile_constraint_replacement
-
-        profile_constraint_replacement(runner, backend)
 
 
 def _retire_bound(runner, frame):

@@ -82,9 +82,12 @@ def test_compact_trie_reload_profiles_both_widths(
 
     # Disjoint children can widen the aligned projection without changing any degree.
     active = backend(2 if change == "degree" else 65)
+    from vllm_gr.platforms.npu.ops.warmup import prewarm_constraint_replacement
+
     tables = hot_update.versioned_constraint_table(
         runner,
         active,
+        before_publish=prewarm_constraint_replacement,
         prepare_backend=constraint_preparer(
             {"stage_lm_head": True, "enable_sid_fastpaths": True}, expected_depth=4
         ),

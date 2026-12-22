@@ -87,11 +87,10 @@ def _finite_paths(
 
 
 def select_narrow_trie(logits, metadata, levels, projection):
-    """Return legal local IDs and validity for the shared-window scorer."""
+    """Return finite legal logits and local IDs for stable Top-K selection."""
     rows = logits.shape[0]
     step = metadata.current_step
     w = levels[step][2].numel()
-    k = metadata.top_k
     ids = torch.empty((rows, w), dtype=torch.int32, device=logits.device)
     values = torch.empty_like(ids, dtype=torch.float32)
     blocks = [
@@ -117,11 +116,4 @@ def select_narrow_trie(logits, metadata, levels, projection):
         *blocks[:3],
         blocks[step],
     )
-    ranked, order = torch.sort(values, dim=-1, descending=True, stable=True)
-    count = min(w, k)
-    valid = torch.isfinite(ranked[:, :count])
-    tokens = ids.gather(1, order[:, :count]).masked_fill(~valid, 0)
-    if count < k:
-        tokens = torch.nn.functional.pad(tokens, (0, k - count))
-        valid = torch.nn.functional.pad(valid, (0, k - count))
-    return tokens.contiguous(), valid.contiguous()
+    return values, ids

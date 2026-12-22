@@ -429,6 +429,20 @@ def _supports_narrow_trie(
     )
 
 
+def _select_legal_columns(
+    values: torch.Tensor, columns: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep legal children in stable token order on ties, without local normalization."""
+    ranked, order = torch.sort(values, dim=-1, descending=True, stable=True)
+    count = min(values.shape[1], k)
+    valid = torch.isfinite(ranked[:, :count])
+    tokens = columns.gather(1, order[:, :count]).masked_fill(~valid, 0)
+    if count < k:
+        tokens = torch.nn.functional.pad(tokens, (0, k - count))
+        valid = torch.nn.functional.pad(valid, (0, k - count))
+    return tokens.contiguous(), valid.contiguous()
+
+
 def _select_trie(
     logits: torch.Tensor,
     metadata: ConstraintMetadata,
@@ -458,10 +472,8 @@ def _select_trie(
         mapping = projection.token_to_column[metadata.current_step]
         columns = mapping.index_select(0, children.flatten()).view_as(children)
     values = logits.gather(1, columns.long()).masked_fill(~legal, -torch.inf)
-    selected = select_unconstrained_candidates(values, metadata.temperatures, metadata.top_k)
-    mask = selected.valid_mask
-    order = selected.token_ids.masked_fill(~mask, 0)
-    tokens = columns.gather(1, order.long()).masked_fill(~mask, 0)
+    values = values.float().masked_fill(~torch.isfinite(values), -torch.inf)
+    tokens, mask = _select_legal_columns(values, columns, metadata.top_k)
     stage_ids = projection.stage_token_ids[metadata.current_step] if projection else None
     return _score_catalog(logits, tokens, mask, metadata.temperatures, stage_ids)
 
@@ -686,7 +698,8 @@ class AscendConstraintBackend:
             ):
                 from .ops.narrow_trie import select_narrow_trie
 
-                tokens, mask = select_narrow_trie(logits, metadata, levels, compact)
+                values, columns = select_narrow_trie(logits, metadata, levels, compact)
+                tokens, mask = _select_legal_columns(values, columns, metadata.top_k)
                 return _score_catalog(
                     logits,
                     tokens,

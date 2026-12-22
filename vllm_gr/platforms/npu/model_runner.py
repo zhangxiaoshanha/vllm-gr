@@ -187,6 +187,8 @@ class AscendModelRunner:
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
         table = runtime_constraint_table(gr)
         if table is not None and table.enabled:
+            from .ops.warmup import prewarm_constraint_replacement
+
             self.constraint_backend = load_constraint_backend(
                 table,
                 device=self.device,
@@ -198,6 +200,7 @@ class AscendModelRunner:
                 self,
                 self.constraint_backend,
                 prepare_backend=constraint_preparer(options, expected_depth=gr.constraint_depth),
+                before_publish=prewarm_constraint_replacement,
             )
         tokenizer = None
         if gr.beam_sid_stage_vocab:
