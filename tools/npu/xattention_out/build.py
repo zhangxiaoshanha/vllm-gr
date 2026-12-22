@@ -17,8 +17,8 @@ from typing import Any
 
 MODULE_NAME = "vllm_gr_xattention_out_ext"
 RECEIPT_NAME = f"{MODULE_NAME}.receipt.json"
-RUNTIME_BASE_VERSIONS = {"torch": "2.10.0", "vllm": "0.34.0"}
-RUNTIME_EXACT_VERSIONS = {"torch-npu": "2.10.0.post7", "vllm-ascend": "0.34.0rc1"}
+LEGACY_BASE_VERSIONS = {"torch": "2.10.0", "vllm": "0.34.0"}
+LEGACY_EXACT_VERSIONS = {"torch-npu": "2.10.0.post7", "vllm-ascend": "0.34.0rc1"}
 
 
 def sha256(path: Path) -> str:
@@ -30,14 +30,27 @@ def sha256(path: Path) -> str:
 
 
 def runtime_versions() -> dict[str, str]:
+    # The native GR image has no external vllm-ascend distribution.
+    # Keep the plan-only path independent of the installed runtime.
+    if importlib.metadata.version("vllm").split("+", 1)[0] != LEGACY_BASE_VERSIONS["vllm"]:
+        from vllm_gr.platforms import compat
+
+        return {
+            "vllm": compat.require_runtime_version("vllm", compat.SUPPORTED_VLLM_VERSION),
+            "torch": compat.require_runtime_version("torch", compat.SUPPORTED_NPU_TORCH_VERSION),
+            "torch-npu": compat.require_runtime_version(
+                "torch-npu", compat.SUPPORTED_TORCH_NPU_VERSION
+            ),
+        }
+
     versions = {
         name: importlib.metadata.version(name)
-        for name in (*RUNTIME_BASE_VERSIONS, *RUNTIME_EXACT_VERSIONS)
+        for name in (*LEGACY_BASE_VERSIONS, *LEGACY_EXACT_VERSIONS)
     }
-    for name, expected in RUNTIME_BASE_VERSIONS.items():
+    for name, expected in LEGACY_BASE_VERSIONS.items():
         if versions[name].split("+", 1)[0] != expected:
             raise ValueError(f"Unsupported {name}: {versions[name]}; expected {expected}")
-    for name, expected in RUNTIME_EXACT_VERSIONS.items():
+    for name, expected in LEGACY_EXACT_VERSIONS.items():
         if versions[name] != expected:
             raise ValueError(f"Unsupported {name}: {versions[name]}; expected {expected}")
     return versions

@@ -219,7 +219,7 @@ Dynamic schedules support one to three effective steps. Fixed-width
 unconstrained generation on Ascend supports up to six steps, subject to
 the model's KV reorder capacity.
 CUDA has no corresponding six-step limit. The v1 and v2 constraint tables
-require exactly three effective steps. Native Ascend Eager also supports
+require exactly three effective steps. Native Ascend also supports
 [fixed-depth Tries](constraint_tables.md#fixed-depth-tries-on-native-ascend)
 with three to six levels and fixed widths. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
@@ -370,6 +370,27 @@ On eligible models, `gr.npu_stage_lm_head` defaults to `true` and projects only
 the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
+
+### Optional Ascend SID fast paths
+
+`additional_config.ascend_gr.enable_sid_fastpaths` is a worker option. Its default
+is `false`. Set it explicitly in the native vLLM configuration for the Ascend
+backend. It does not change the artifact or the request schema.
+
+```python
+additional_config = {
+    "ascend_gr": {"stage_lm_head": True, "enable_sid_fastpaths": True}
+}
+```
+
+For serving, pass the same object with
+`--additional-config '{"ascend_gr":{"stage_lm_head":true,"enable_sid_fastpaths":true}}'`.
+Use `constraint_trie_v1`. Stage projection is required for the narrow selector.
+FP16 and BF16 FULL Decode graphs can bind attention outputs independently of
+the suffix layout. Shorter views require a constant beam width divisible by
+32 and a three- or four-stage schedule. Keep the default xLLM setting. Trie
+tables already use the standard Beam decision path.
+See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
 
 ### User-history KV residency
 

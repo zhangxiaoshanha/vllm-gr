@@ -65,10 +65,15 @@ For a fourth selection after `[1, 3, 4]`, only the successors of that entire
 prefix within the selected root participate. The selector masks padded
 columns before passing their logits to the native candidate kernel, then
 maps the resulting local indices back to vocabulary IDs. Only legal children can survive Top-K.
-Scores use the full shared logits window, including illegal continuations,
-so parents with different legal sets remain comparable.
+Scores use the shared logits window, including illegal continuations. With a
+compact head this is the union of stage tokens across roots, excluding alignment
+padding. Different parents are therefore compared over the same domain.
 The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
 prefix tuples to check the CSR implementation independently.
+
+The native Ascend graph captures the model forward. The selector follows
+the current root and Beam history outside capture. A D-token catalog binds
+a suffix bank with D-1 steps, even if the runtime capacity is larger.
 
 ## Request routing
 

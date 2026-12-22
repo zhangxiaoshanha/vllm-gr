@@ -75,6 +75,29 @@ def warmup_beam_ops(runner) -> None:
     runner.synchronize()
 
 
+def _projection_shape(backend):
+    projection = backend.stage_projection
+    if projection is None:
+        return None
+    # Equal padded strides can hide a changed denominator or a newly eligible root.
+    widths = tuple(ids.numel() for ids in backend.stage_vocab.stage_token_ids)
+    return projection.vocab_size, projection.dtype, widths, backend.compact_probes().keys()
+
+
+def profile_constraint_replacement(runner, backend) -> None:
+    """Probe changed selection shapes before publishing a replacement Trie."""
+    active = current_backend(runner.constraint_backend)
+    # Degrees determine scratch and row chunking. The union of child tokens
+    # independently determines the compact logits stride used by Triton.
+    if (
+        backend.info.table_metadata.max_degrees == active.info.table_metadata.max_degrees
+        and _projection_shape(backend) == _projection_shape(active)
+    ):
+        return
+    _profile_constraint_selection(runner, backend)
+    runner.synchronize()
+
+
 def _profile_constraint_selection(runner, backend) -> None:
     # Readiness only checks a few rows. A single root can hold the entire
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
@@ -84,15 +107,15 @@ def _profile_constraint_selection(runner, backend) -> None:
     prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
-    # Profile all Trie steps and every unpadded compact stage of legacy tables.
-    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, backend.profile_roots)]
+    full = tuple(enumerate(backend.profile_roots))
+    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, full)]
     projection = backend.stage_projection
     if projection is not None:
-        roots = (0,) * len(backend.stage_vocab.stage_token_ids)
-        shapes.append((projection.vocab_size, projection.dtype, roots))
-    for vocab, dtype, roots in shapes:
+        probes = tuple((step, root) for (step, _), root in backend.compact_probes().items())
+        shapes.append((projection.vocab_size, projection.dtype, probes))
+    for vocab, dtype, probes in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        for stage, root in enumerate(roots):
+        for stage, root in probes:
             backend.select_request(
                 logits,
                 SelectionRequest(prefixes, temperatures, stage, k, HostRoots((root,) * rows)),

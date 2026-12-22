@@ -7,7 +7,7 @@ regions served by the same model and tokenizer.
 
 ## Fixed-depth Tries on native Ascend
 
-Use `constraint_trie_v1` for fixed-width Eager requests with three to six
+Use `constraint_trie_v1` for fixed-width requests with three to six
 generated SID tokens. The checkpoint, tokenizer and catalog must agree on
 the depth. Existing three-token v1/v2 tables retain the xLLM fast path.
 A three-token model with a synthetic fourth level can exercise the execution
@@ -39,9 +39,11 @@ print("artifact", "sha256:" + hashlib.sha256(data).hexdigest())
 print("tokenizer", digest)
 ```
 
-Set the native option `enforce_eager=True` in `GRLLM` or pass
-`--enforce-eager` to `vllm serve --gr`. Use the same GR settings for both
-entrypoints and substitute the printed digests.
+Substitute the digests in the GR settings below. Pass `enforce_eager=True`
+to `GRLLM` or `--enforce-eager` to `vllm serve --gr` for Eager.
+For native graph replay, leave Eager disabled and enable both
+`gr.beam_graph_enabled` and `gr.prefill_graph_enabled`. Use exact
+`gr.prefill_token_buckets` for score comparisons with Eager.
 
 ```yaml
 gr:
@@ -67,8 +69,12 @@ The request budget after excluding boundary tokens must equal the depth.
 
 For two prompts in this four-level example, pass `trie_ids=[0, 1]` to `beam_search`. Use
 `max_tokens=4` without boundary tokens, or `max_tokens=6` when requesting
-both a begin and an end token. The runtime uses the full LM head and native
-Beam updates. Stage-specific projections and graph replay are unsupported.
+both a begin and an end token. By default, the runtime uses the full LM
+head and native Beam updates. To project only the legal vocabulary for each
+stage on a supported model, set `additional_config.ascend_gr.stage_lm_head`
+to `true` and keep `gr.npu_stage_lm_head` enabled. This choice is independent
+of the [optional SID fast paths](README.md#optional-ascend-sid-fast-paths).
+
 The [layout and state transitions](../design/module/constraint_tables.md#fixed-depth-ascend-tries)
 are separate from the three-token formats described below.
 

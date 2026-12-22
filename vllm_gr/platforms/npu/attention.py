@@ -187,6 +187,23 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
 
             execution = self._gr_execution or xattention
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
+            decode_kwargs: dict[str, torch.Tensor | bool | None] = {}
+            binding = None
+            if attn_metadata.step_tensor is not None:
+                from .sid_capture import active_decode
+
+                decode_kwargs.update(
+                    step_tensor=attn_metadata.step_tensor, beam_slots=attn_metadata.beam_slots
+                )
+                binding = active_decode()
+                if (
+                    execution is xattention
+                    and binding is not None
+                    and binding.metadata is attn_metadata
+                ):
+                    decode_kwargs["appended"] = binding.consume(layer.layer_name, query, key, value)
+                    if output.is_contiguous():
+                        decode_kwargs["out"] = output.view_as(query)
             result = execution.xattention_decode(
                 query,
                 key,
@@ -198,16 +215,12 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 suffix_v,
                 attn_metadata.decode_step,
                 self.scale,
-                **(
-                    {
-                        "step_tensor": attn_metadata.step_tensor,
-                        "beam_slots": attn_metadata.beam_slots,
-                    }
-                    if attn_metadata.step_tensor is not None
-                    else {}
-                ),
+                **decode_kwargs,
             )
-            output.copy_(result)
+            if binding is not None and result is decode_kwargs.get("out"):
+                binding.hits.add("xattention_out")
+            else:
+                output.copy_(result)
             return output
         if attn_metadata is None:
             raise ValueError("Ascend attention requires ModelRunner metadata")

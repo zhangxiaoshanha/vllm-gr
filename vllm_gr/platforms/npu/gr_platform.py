@@ -26,6 +26,12 @@ from .platform import AscendPlatform, require_v2_model_runner
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"
+_BOOL_OPTIONS = (
+    "stage_lm_head",
+    "enable_static_kernel",
+    "enable_super_kernel",
+    "enable_sid_fastpaths",
+)
 
 
 def resolve_options(config, *, model=None):
@@ -34,13 +40,9 @@ def resolve_options(config, *, model=None):
     if gr.npu_decode_execution == "cascade":
         raise ValueError("Native Ascend V2 supports only XAttention (xllm)")
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
-    if not isinstance(options, Mapping) or options.keys() - {
-        "stage_lm_head",
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    if not isinstance(options, Mapping) or options.keys() - set(_BOOL_OPTIONS):
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+    for key in _BOOL_OPTIONS:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
@@ -58,8 +60,6 @@ def resolve_options(config, *, model=None):
         assert table is not None
         if table.backend not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.PLATFORM):
             raise ValueError("Native Ascend constraints require backend: auto or platform")
-        if table.format == TRIE_TABLE_FORMAT and not config.model_config.enforce_eager:
-            raise ValueError("Trie layout currently requires enforce_eager=True")
         assert table.max_top_k is not None
         candidate_width = resolve_candidate_width(gr)
         if candidate_width > table.max_top_k:
@@ -69,9 +69,12 @@ def resolve_options(config, *, model=None):
     if options.get("stage_lm_head") and not (canonical or gr.beam_sid_stage_vocab):
         raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
     resolved = dict(options)
-    if table is not None and table.format == TRIE_TABLE_FORMAT:
-        if options.get("stage_lm_head"):
-            raise ValueError("Trie layout requires the full LM head")
+    if (
+        table is not None
+        and table.format == TRIE_TABLE_FORMAT
+        and not options.get("stage_lm_head", False)
+    ):
+        # Keep the default full-head path for the new format.
         resolved["stage_lm_head"] = False
     elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head and options.get("stage_lm_head", True)

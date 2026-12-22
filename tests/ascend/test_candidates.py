@@ -449,8 +449,7 @@ def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
         assert output.logprobs[0, 0] < -7.99
         assert output.logprobs[1, 0] > -0.32
         assert output.logprobs[:, 0].argmax().item() == 1
-        if not compact:
-            _check_trie_parent_order(logits, metadata, output, compact)
+        _check_trie_parent_order(logits, metadata, output, compact)
     finally:
         backend.close()
 
