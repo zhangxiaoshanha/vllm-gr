@@ -679,7 +679,8 @@ def test_trie_native_eager_dispatch(
         wider = [paths[0], paths[1] + [(1, 3, 4, 12) + (3,) * (depth - 4)]]
         narrower = [catalog[1:] for catalog in paths]
 
-        def fail_profile(runner: Any, candidate: Any) -> None:
+        def fail_profile(runner: Any, candidate: Any, *, include_full_head: bool) -> None:
+            assert include_full_head
             if candidate.info.table_metadata.max_degrees[3] == 3:
                 assert candidate.profile_roots[3] == 1
             raise RuntimeError("injected profile failure")
@@ -688,10 +689,12 @@ def test_trie_native_eager_dispatch(
             patch.setattr(
                 "vllm_gr.platforms.npu.ops.warmup._profile_constraint_selection", fail_profile
             )
-            # A fresh version with unchanged per-level maxima must skip the probe.
-            path.write_bytes(data)
-            active = runner.constraint_backend.reload(str(path), "same-degrees")
-            for version, catalogs in (("wider", wider), ("narrower", narrower)):
+            # Equal maxima do not guarantee the same scoring or per-root kernel path.
+            for version, catalogs in (
+                ("same-degrees", paths),
+                ("wider", wider),
+                ("narrower", narrower),
+            ):
                 path.write_bytes(
                     build_trie_artifact(catalogs, vocab_size=16, tokenizer_digest=digest)
                 )
