@@ -313,6 +313,113 @@ def test_wider_trie_reload_keeps_active_projection_on_allocation_failure(
     tables.close()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_checks_scoring_capacity_before_publication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+    )
+    from vllm_gr.platforms.npu import candidates
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.v1.worker import hot_update
+
+    device = torch.device("cpu")
+    rows = 16
+    compiler = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 12288, tokenizer_digest="sha256:" + "b" * 64
+    )
+    catalog = [[str(i % 128), str(128 + i), str(128 + i)] for i in range(8193)]
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            compiler.compile_catalog(catalog),
+            device=device,
+            max_top_k=4,
+            max_rows=rows,
+            op=_fused_candidate_set_op,
+        )
+
+    initial = backend()
+    # Both heads pad to 8320. Only the second stage crosses into dense scoring.
+    catalog[-1][1] = "8319"
+    replacement = backend()
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, head_dtype=None, enforce_eager=True, get_vocab_size=lambda: 12288
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=rows),
+    )
+    runner: Any = AscendModelRunner(cast(Any, config), device)
+    runner.model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    runner.synchronize = Mock()
+    spec = ConstraintTableSpec(
+        path="/tmp/table.safetensors",
+        enabled=True,
+        max_top_k=4,
+        artifact_digest="sha256:" + "a" * 64,
+        tokenizer_digest="sha256:" + "b" * 64,
+    )
+    GRConfig(
+        beam_max_width=4, constraint=ConstraintConfig(ConstraintMode.TABLE, spec)
+    ).write_to_vllm_config(config)
+    monkeypatch.setattr(StageProjection, "supports", lambda _: True)
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+    monkeypatch.setattr(
+        "vllm_gr.constraints.loader.load_constraint_backend", lambda *a, **kw: initial
+    )
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    runner._initialize_gr()
+    tables = runner.constraint_backend
+    version = tables.version
+    score = candidates.score_selected_tokens
+    widths: list[int] = []
+    fail_dense = True
+
+    def check_capacity(window: torch.Tensor, *args: Any) -> torch.Tensor:
+        if window.shape[0] == rows:
+            assert tables.current is initial
+            widths.append(window.shape[1])
+            if fail_dense and window.shape[1] == 8192:
+                raise torch.OutOfMemoryError("dense scoring allocation failed")
+        return score(window, *args)
+
+    monkeypatch.setattr(candidates, "score_selected_tokens", check_capacity)
+    try:
+        assert initial.stage_projection is not None and initial.stage_projection.vocab_size == 8320
+        assert initial.stage_vocab is not None
+        assert [ids.numel() for ids in initial.stage_vocab.stage_token_ids] == [128, 8193, 8193]
+        with pytest.raises(torch.OutOfMemoryError, match="dense scoring"):
+            tables.reload("replacement", "v2")
+        assert widths == [128, 8192]
+        assert replacement.state is BackendState.CLOSED
+        assert tables.version == version and tables.current is initial
+        logits = initial.stage_projection.compute_logits(torch.ones(1, 2, dtype=torch.bfloat16), 0)
+        metadata = ConstraintMetadata(torch.zeros(1, 3, dtype=torch.int32), torch.ones(1), 0, 4)
+        assert initial.select_for_rows(logits, metadata, (0,)).valid_mask.all()
+
+        fail_dense = False
+        widths.clear()
+        replacement = backend()
+        assert tables.reload("replacement", "v2") is replacement
+        assert widths == [128, 8192, 8193]
+        assert replacement.stage_projection is not None
+        assert replacement.stage_projection.vocab_size == 8320
+        assert tables.version == "v2" and tables.current is replacement
+        runner.synchronize.assert_called_once()
+    finally:
+        tables.close()
+
+
 def _stage_logits(
     full: torch.Tensor, backend: AscendConstraintBackend, step: int
 ) -> tuple[torch.Tensor, torch.Tensor]:

@@ -400,6 +400,20 @@ def _score_catalog(
     return ConstraintOutput(token_ids, scores, mask)
 
 
+def _select_legal_columns(
+    values: torch.Tensor, columns: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep legal children in stable token order on ties, without local normalization."""
+    ranked, order = torch.sort(values, dim=-1, descending=True, stable=True)
+    count = min(values.shape[1], k)
+    valid = torch.isfinite(ranked[:, :count])
+    tokens = columns.gather(1, order[:, :count]).masked_fill(~valid, 0)
+    if count < k:
+        tokens = torch.nn.functional.pad(tokens, (0, k - count))
+        valid = torch.nn.functional.pad(valid, (0, k - count))
+    return tokens.contiguous(), valid.contiguous()
+
+
 def _select_trie(
     logits: torch.Tensor,
     metadata: ConstraintMetadata,
@@ -422,10 +436,8 @@ def _select_trie(
         nodes = indices.masked_fill(~matches, 0).amax(dim=1)
     # Legal children restrict Top-K, not the probability denominator.
     values = logits.gather(1, ids.long()).masked_fill(~valid, -torch.inf)
-    selected = select_unconstrained_candidates(values, metadata.temperatures, metadata.top_k)
-    mask = selected.valid_mask
-    columns = selected.token_ids.masked_fill(~mask, 0)
-    tokens = ids.gather(1, columns.long()).masked_fill(~mask, 0)
+    values = values.float().masked_fill(~torch.isfinite(values), -torch.inf)
+    tokens, mask = _select_legal_columns(values, ids, metadata.top_k)
     return _score_catalog(logits, tokens, mask, metadata.temperatures)
 
 

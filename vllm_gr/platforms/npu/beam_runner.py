@@ -65,16 +65,6 @@ def prepare_constraint_backend(
     if expected_depth is not None and metadata.depth != expected_depth:
         raise ValueError("Trie depth must match the configured Beam schedule")
     backend.prepare_stage_vocab(stage_lm_head)
-    if metadata.max_degrees and runner.beam_execution is not None:
-        # A narrower Trie can increase the row chunk and require more scratch.
-        from .ops.warmup import _profile_constraint_selection
-
-        active = runner.constraint_backend.current.info.table_metadata
-        if any(
-            new != old for new, old in zip(metadata.max_degrees, active.max_degrees, strict=True)
-        ):
-            _profile_constraint_selection(runner, backend)
-            runner.synchronize()
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
 

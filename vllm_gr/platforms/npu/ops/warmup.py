@@ -75,7 +75,18 @@ def warmup_beam_ops(runner) -> None:
     runner.synchronize()
 
 
-def _profile_constraint_selection(runner, backend) -> None:
+@torch.inference_mode()
+def prewarm_constraint_replacement(runner, backend) -> None:
+    """Validate the incoming catalog at capacity before switching the live version."""
+    # Equal padded widths can hide a switch from tiled to dense scoring.
+    # Surface asynchronous errors while the version owner can still reject it.
+    _profile_constraint_selection(
+        runner, backend, include_full_head=bool(backend.info.table_metadata.max_degrees)
+    )
+    runner.synchronize()
+
+
+def _profile_constraint_selection(runner, backend, *, include_full_head: bool = True) -> None:
     # Readiness only checks a few rows. A single root can hold the entire
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
     model = runner.vllm_config.model_config
@@ -85,8 +96,12 @@ def _profile_constraint_selection(runner, backend) -> None:
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
     # Profile all Trie steps and every unpadded compact stage of legacy tables.
-    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, backend.profile_roots)]
     projection = backend.stage_projection
+    shapes = []
+    if projection is None or include_full_head:
+        shapes.append(
+            (model.get_vocab_size(), model.head_dtype or model.dtype, backend.profile_roots)
+        )
     if projection is not None:
         roots = (0,) * len(backend.stage_vocab.stage_token_ids)
         shapes.append((projection.vocab_size, projection.dtype, roots))
