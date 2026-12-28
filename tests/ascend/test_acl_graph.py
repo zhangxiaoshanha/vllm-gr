@@ -407,6 +407,26 @@ def _multi_batch_graph_manager(
     return m.AscendGraphManager(runner, gr, {})
 
 
+@pytest.mark.parametrize("depth", [3, 4, 5, 6])  # type: ignore[misc]
+def test_trie_suffix_history_uses_catalog_depth(
+    graph_module: Any, depth: int, tmp_path: Path
+) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        beam_width=[4] * depth,
+        candidate_width=[4] * depth,
+        max_decode_steps=6,
+        constraint_mode="table",
+        constraint_table={
+            "path": str(tmp_path / "catalog.safetensors"),
+            "format": "constraint_trie_v1",
+            "max_top_k": 4,
+            "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
+        },
+    )
+    assert manager.steps == depth - 1
+
+
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
     manager = _multi_batch_graph_manager(graph_module, max_active=3, prefill=True)
     assert manager.bsnd_specs == ((8, 2),)
