@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_gr.config.models import (
-    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    TRIE_TABLE_FORMAT,
     parse_cached_prefill_spec,
     runtime_constraint_table,
 )
@@ -254,7 +254,15 @@ class AscendGraphManager:
         self.max_batch, _ = beam_capacity(gr, scheduler)
         self.batch_sizes = tuple(b for b in gr.deployment.beam_batch_sizes if b <= self.max_batch)
         self.max_kvlen = min(max_context, gr.deployment.prefill_kv_bound or max_context)
-        self.steps = max(0, gr.beam_max_decode_steps - 1)
+        # A fixed-depth Trie only admits D-token requests, even when the
+        # startup capacity is larger. Replay must bind their exact suffix bank.
+        table = runtime_constraint_table(gr)
+        depth = (
+            gr.constraint_depth
+            if table is not None and table.format == TRIE_TABLE_FORMAT
+            else gr.beam_max_decode_steps
+        )
+        self.steps = max(0, depth - 1)
         self.piecewise_shape = self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
         widths = set(gr.beam_graph_widths or ())
@@ -337,7 +345,7 @@ class AscendGraphManager:
             budget = min(budget, scheduled)
         # Match Beam admission. The KV bound applies only to Prefill.
         table = runtime_constraint_table(self.gr)
-        generation = CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1
+        generation = self.gr.constraint_depth if table is not None and table.enabled else 1
         return min(self.max_kvlen, config.model_config.max_model_len - generation), budget
 
     def _repeat_prefill_shapes(self, config):
