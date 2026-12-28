@@ -201,7 +201,10 @@ class AscendModelRunner:
                 self,
                 self.constraint_backend,
                 prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                    runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                    runner,
+                    backend,
+                    stage_lm_head=bool(options.get("stage_lm_head")),
+                    expected_depth=gr.constraint_depth,
                 ),
                 validate_activation=validate_constraint_activation,
             )
@@ -717,13 +720,14 @@ class AscendModelRunner:
 
     def profile_constraint_prefill(self, backend) -> None:
         """Check eager Prefill with the incoming and retained weights resident."""
-        from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
         from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
         assert self.beam_execution is not None
         scheduler = self.vllm_config.scheduler_config
         # Admission reserves the full SID depth and schedules Prefill in one frame.
-        prompt_limit = self.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        prompt_limit = (
+            self.model_config.max_model_len - self.beam_execution.gr_config.constraint_depth
+        )
         budget = scheduler.max_num_batched_tokens
         scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
         if scheduled:
@@ -745,10 +749,10 @@ class AscendModelRunner:
 
     def profile_constraint_decode(self, budget: SuffixMemoryBudget) -> None:
         """Check eager Decode with the suffix bank and any reorder scratch live."""
-        from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 
         history = budget.history
-        prefix = self.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        assert self.beam_execution is not None
+        prefix = self.model_config.max_model_len - self.beam_execution.gr_config.constraint_depth
         if prefix < 1:
             return
         graph = self.graph_manager
