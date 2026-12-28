@@ -156,7 +156,9 @@ def _stage_routes(shapes, roots, *, compact):
     return routes
 
 
-def _profile_beam_advance(runner, batch, step, selected):
+def _profile_beam_advance(
+    runner, batch, step, selected, *, depth=CONSTRAINT_TABLE_MAX_DECODE_STEPS
+):
     """Exercise both decisions without overwriting an in-flight batch's state."""
     rows, k = selected.logprobs.shape
     _, scores, indices = runner.beam_workspace.scores_view(batch, rows // batch, k)
@@ -169,7 +171,7 @@ def _profile_beam_advance(runner, batch, step, selected):
         stable=True,
         out=(scores, indices),
     )
-    if step != CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1:
+    if step != depth - 1:
         return
 
     # The final output need not fit the next Decode's row budget. Read the
@@ -228,6 +230,8 @@ def _profile_constraint_selection(
     gr = runner.beam_execution.gr_config
     k = min(candidate_capacity(gr), backend.info.max_top_k)
     workspace = getattr(runner, "beam_workspace", None)
+    roots_by_step = backend.profile_roots
+    depth = len(roots_by_step) or CONSTRAINT_TABLE_MAX_DECODE_STEPS
 
     def reserve(blocks):
         return [torch.empty(size, dtype=torch.uint8, device=runner.device) for size in blocks]
@@ -236,6 +240,10 @@ def _profile_constraint_selection(
         routes = _stage_routes(
             shapes, backend.info.table_metadata.trie_count, compact=weight is not None
         )
+        if roots_by_step:
+            # Run the widest root for this level at the largest admitted batch.
+            count = max(routes)
+            routes[count][0] = (roots_by_step[step],) * count
         if workspace is not None:
             # Sort workspace depends on both B and W*K, not just the total rows.
             for count, _ in shapes:
@@ -243,7 +251,7 @@ def _profile_constraint_selection(
                     routes[count] = [(0,) * count]
         for rows, groups in routes.items():
             reservation = reserve(selection)
-            prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+            prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
             metadata = ConstraintMetadata(prefixes, temperatures, step, k)
             if weight is None:
                 logits = runner.profile_full_logits(rows)
@@ -266,12 +274,12 @@ def _profile_constraint_selection(
             if workspace is not None:
                 for count, batch in shapes:
                     if count == rows:
-                        _profile_beam_advance(runner, batch, step, selected)
+                        _profile_beam_advance(runner, batch, step, selected, depth=depth)
             if resize:
                 # The destination overlaps logits and candidates after sorting.
                 del reservation
                 reservation = reserve(resize)
-            if budget is not None and step == 1:
+            if budget is not None and 0 < step < depth - 1:
                 for count, batch in shapes:
                     if count == rows:
                         width = min(
@@ -290,8 +298,11 @@ def _profile_constraint_selection(
     # Startup covers a future return to the full head. During activation a
     # resize can require more suffix storage before the final projection.
     projection = backend.stage_projection
-    if projection is None or include_full_head:
-        last = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+    if roots_by_step:
+        for step in range(depth):
+            profile(step)
+    elif projection is None or include_full_head:
+        last = depth - 1
         if budget is not None and any(
             budget.stage_shapes(1, batch) != budget.stage_shapes(last, batch)
             for _, batch in _stage_shapes(gr, scheduler, backend, 1, k)
