@@ -629,6 +629,33 @@ def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> No
     assert manager.misses == 1
 
 
+@pytest.mark.parametrize("depth", [3, 4, 5, 6])  # type: ignore[misc]
+def test_trie_graph_shapes_use_catalog_depth(graph_module: Any, depth: int, tmp_path: Path) -> None:
+    # With 384 cached tokens, reserve exactly D more positions for generation.
+    query = 512 - 384 - depth
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        max_context=512,
+        max_rows=256,
+        prefill=True,
+        prefill_token_buckets=[256],
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=[f"1x384+{query}", f"1x384+{query + 1}"],
+        beam_width=[4] * depth,
+        candidate_width=[4] * depth,
+        max_decode_steps=6,
+        constraint_mode="table",
+        constraint_table={
+            "path": str(tmp_path / "catalog.safetensors"),
+            "format": "constraint_trie_v1",
+            "max_top_k": 4,
+            "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
+        },
+    )
+    assert manager.steps == depth - 1
+    assert manager.cached_specs == (((0, query), (512 - depth,)),)
+
+
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
     manager = _multi_batch_graph_manager(graph_module, max_active=3, prefill=True)
     assert manager.bsnd_specs == ((8, 2),)
