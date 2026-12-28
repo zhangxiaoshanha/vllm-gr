@@ -61,6 +61,8 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
         "platforms/npu/ops/beam_kernel.py",
         "platforms/npu/ops/candidate_topk.py",
         "platforms/npu/ops/catalog_scoring.py",
+        "platforms/npu/ops/narrow_trie.py",
+        "platforms/npu/ops/suffix_history.py",
         "platforms/npu/ops/qkv_kernel.py",
         "platforms/npu/ops/repeat_delta_kernel.py",
         "v1/worker/cuda/beam_final_output.py",
