@@ -20,7 +20,7 @@ def test_onerec_gr_beam_eager(monkeypatch: pytest.MonkeyPatch) -> None:
     _run_onerec_gr_beam(monkeypatch, compile_model=False, capture_graph=False)
 
 
-def _check_trie_scores(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+def _check_trie_scores(monkeypatch: pytest.MonkeyPatch, sparse: bool = False) -> set[int]:
     """Check the actual model logits independently of the device scorer."""
     from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
 
@@ -29,6 +29,8 @@ def _check_trie_scores(monkeypatch: pytest.MonkeyPatch) -> set[int]:
 
     def checked(backend: Any, logits: Any, request: Any) -> Any:
         result = select(backend, logits, request)
+        if sparse:
+            assert request.cursor.edges is not None
         seen.add(request.step)
         full = logits.cpu().double()
         temperature = request.temperatures.cpu().double().reshape(-1, 1)
@@ -49,9 +51,18 @@ def _check_trie_scores(monkeypatch: pytest.MonkeyPatch) -> set[int]:
 
 
 @pytest.mark.l3  # type: ignore[misc]
-@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "depth,sparse",
+    [
+        (4, False),
+        (5, False),
+        (6, False),
+        pytest.param(5, True, id="sparse5"),
+        pytest.param(6, True, id="sparse6"),
+    ],
+)  # type: ignore[misc]
 def test_onerec_synthetic_trie_eager_graph(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, sparse: bool
 ) -> None:
     """Compare real model forwards and synthetic Trie routing across execution modes."""
     import hashlib
@@ -128,6 +139,7 @@ def test_onerec_synthetic_trie_eager_graph(
             model=model,
             dtype="bfloat16",
             enforce_eager=not graph,
+            additional_config={"ascend_gr": {"enable_sparse_trie": sparse and graph}},
             compilation_config=CompilationConfig(
                 mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
             ),
@@ -159,7 +171,7 @@ def test_onerec_synthetic_trie_eager_graph(
                 if graph:
                     before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
                 with monkeypatch.context() as probe:
-                    seen = _check_trie_scores(probe)
+                    seen = _check_trie_scores(probe, sparse and graph)
                     result = llm.beam_search(prompts, params, trie_ids=roots, output_mode="compact")
                     assert seen == set(range(depth))
                 if graph:

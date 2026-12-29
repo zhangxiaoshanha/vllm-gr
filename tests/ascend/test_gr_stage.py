@@ -940,6 +940,7 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
         "enable_static_kernel": True,
         "enable_super_kernel": False,
         "enable_sid_fastpaths": True,
+        "enable_sparse_trie": True,
     }
     config.additional_config["ascend_gr"] = valid
     assert native.resolve_options(config) == valid
@@ -949,6 +950,7 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
         ({"stage_lm_head": False}, r"ascend_gr\.stage_lm_head has moved to gr\.npu_stage_lm_head"),
         ({"enable_trie_projection": 1}, "must be a boolean"),
         ({"enable_sid_fastpaths": 1}, "must be a boolean"),
+        ({"enable_sparse_trie": 1}, "must be a boolean"),
         ({"decode_graph_widths": [2, 4]}, "Unknown Ascend"),
         ({"bsnd_capture_specs": "128,1"}, "Unknown Ascend"),
         ({"unknown": True}, "Unknown Ascend"),

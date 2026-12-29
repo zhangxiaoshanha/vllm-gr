@@ -40,6 +40,27 @@ if TYPE_CHECKING:
     from .ops.candidate_topk import CandidateWorkspace
 
 
+@dataclass(slots=True)
+class TrieCursor:
+    # Owned by one execution, never shared across sessions or backend versions.
+    nodes: torch.Tensor | None = None
+    edges: torch.Tensor | None = None
+
+    def advance(self, workspace, valid: torch.Tensor) -> None:
+        assert self.edges is not None
+        batch, width = valid.shape
+        k = self.edges.shape[1]
+        _, _, ranks = workspace.scores_view(batch, self.edges.shape[0] // batch, k)
+        chosen = self.edges.view(batch, -1).gather(1, ranks[:, :width])
+        self.nodes = chosen.masked_fill(~valid, -1).flatten()
+        self.edges = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseRequest(SelectionRequest):
+    cursor: TrieCursor | None = None
+
+
 MAX_CONSTRAINED_TOP_K = 256
 _SID_TOKEN = re.compile(r"<s_([abc])_([0-9]+)>")
 ConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
@@ -783,9 +804,18 @@ class AscendConstraintBackend:
         return _score_catalog(logits, token_ids, mask, metadata.temperatures, stage_ids)
 
     def _select_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...],
+        cursor: TrieCursor | None = None,
     ) -> ConstraintOutput:
         parts = []
+        if cursor is not None:
+            from .ops.experimental_csr import select as select_csr
+
+            projection = self._active_stage_vocab(logits)
+            if metadata.current_step == 0:
+                cursor.nodes = torch.zeros(len(roots), dtype=torch.int32, device=logits.device)
+            assert cursor.nodes is not None and cursor.nodes.numel() == len(roots)
+            edges = []
         start = 0
         while start < len(roots):
             stop = start + 1
@@ -801,8 +831,18 @@ class AscendConstraintBackend:
                 else temperatures[start:stop],
                 trie_ids=None,
             )
-            parts.append(self._invoke(logits[start:stop], part, roots[start]))
+            if cursor is None:
+                parts.append(self._invoke(logits[start:stop], part, roots[start]))
+            else:
+                output, child = select_csr(
+                    logits[start:stop], cursor.nodes[start:stop],
+                    self._trie_levels[roots[start]], part, projection,
+                )
+                parts.append(output)
+                edges.append(child)
             start = stop
+        if cursor is not None:
+            cursor.edges = edges[0] if len(edges) == 1 else torch.cat(edges)
         if len(parts) == 1:
             return parts[0]
         return ConstraintOutput(
@@ -812,7 +852,8 @@ class AscendConstraintBackend:
         )
 
     def select_for_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...],
+        cursor: TrieCursor | None = None,
     ) -> ConstraintOutput:
         """Route immutable host root IDs in request-major physical row order."""
         if self.state is not BackendState.READY:
@@ -833,6 +874,9 @@ class AscendConstraintBackend:
             info,
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
+        if cursor is not None:
+            # Preserve physical row order for the next request-local beam gather.
+            return self._select_rows(logits, unrooted, trie_ids, cursor)
         if stage_vocab is None:
             return self._select_rows(logits, unrooted, trie_ids)
         return npu_routing.select_compact_rows(logits, unrooted, trie_ids, self._select_rows)
@@ -867,12 +911,23 @@ class AscendConstraintBackend:
             raise RuntimeError("Ascend readiness requires an initializing backend")
         return self._select_checked(logits, metadata)
 
+    def supports_sparse(self, logits: torch.Tensor, depth: int, k: int) -> bool:
+        return (
+            depth in (5, 6)
+            and bool(self._trie_levels)
+            and len(self._trie_levels[0]) == depth
+            and logits.device.type == "npu"
+            and logits.numel() < 2**31
+            and 0 < k <= MAX_CONSTRAINED_TOP_K
+        )
+
     def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
         if isinstance(request.routing, HostRoots):
             metadata = ConstraintMetadata(
                 request.prefixes, request.temperatures, request.step, request.top_k
             )
-            output = self.select_for_rows(logits, metadata, request.routing.roots)
+            cursor = request.cursor if isinstance(request, SparseRequest) else None
+            output = self.select_for_rows(logits, metadata, request.routing.roots, cursor)
         else:
             output = self.select(logits, metadata_from_request(request))
         return result_from_output(output)

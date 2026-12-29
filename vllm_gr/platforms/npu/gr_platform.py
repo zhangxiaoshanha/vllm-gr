@@ -32,6 +32,7 @@ _BOOL_OPTIONS = (
     "enable_static_kernel",
     "enable_super_kernel",
     "enable_sid_fastpaths",
+    "enable_sparse_trie",
 )
 
 

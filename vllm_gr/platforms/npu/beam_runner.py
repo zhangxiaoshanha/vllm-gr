@@ -37,7 +37,9 @@ from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
 from .candidates import (
     AscendConstraintBackend,
+    SparseRequest,
     StageProjection,
+    TrieCursor,
     TrieStageVocabulary,
     build_sid_stage_vocab,
     select_sid_stage_candidates,
@@ -212,6 +214,8 @@ class AscendBeamExecution:
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
         self._prepare_backend = constraint_preparer(options)
+        self._sparse_enabled = bool(options.get("enable_sparse_trie"))
+        self._cursor: TrieCursor | None = None
         self._compact_history: CompactHistory | None = None
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
@@ -687,16 +691,19 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_request(
-                logits.contiguous(),
-                SelectionRequest(
-                    prefixes,
-                    temperatures,
-                    metadata.stage_index,
-                    view.candidate_top_k,
-                    HostRoots(view.expand_per_request(self.trie_ids)),
-                ),
-            )
+            args = (prefixes, temperatures, metadata.stage_index, view.candidate_top_k,
+                    HostRoots(view.expand_per_request(self.trie_ids)))
+            if self._sparse_enabled and not use_xllm and self._active_backend.supports_sparse(
+                logits, metadata.beam_params.max_tokens, view.candidate_top_k
+            ):
+                if metadata.stage_index == 0:
+                    self._cursor = TrieCursor()
+            else:
+                # A fallback breaks the chain; only a fresh Prefill may start it.
+                self._cursor = None
+            request = (SparseRequest(*args, cursor=self._cursor) if self._cursor is not None
+                       else SelectionRequest(*args))
+            candidates = self._active_backend.select_request(logits.contiguous(), request)
         elif self.sid_vocab is not None:
             candidates = result_from_output(
                 select_sid_stage_candidates(
@@ -741,6 +748,8 @@ class AscendBeamExecution:
                 workspace=self.runner.beam_workspace,
             )
             decision = BeamDecision(state, parents)
+            if self._cursor is not None and not metadata.is_last_stage:
+                self._cursor.advance(self.runner.beam_workspace, state.valid_mask)
         self.beams = decision.state
         self.previous = metadata
         output = GRModelRunnerOutput.logical(view.request_ids)
@@ -853,6 +862,7 @@ class AscendBeamExecution:
         self.trie_ids = ()
         version, self._active_version = self._active_version, None
         self._active_backend = None
+        self._cursor = None
         if version is not None:
             assert self.constraint_backend is not None
             self.constraint_backend.release(version)

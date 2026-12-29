@@ -387,7 +387,7 @@ while preserving the same family mask and scoring semantics. Setting it to
 
 ### Optional Ascend SID fast paths
 
-Both worker options below default to `false`. For `constraint_trie_v1`,
+The worker options below default to `false`. For `constraint_trie_v1`,
 `enable_trie_projection` requests a compact LM head when `gr.npu_stage_lm_head`
 allows it and the model supports it. The separate `enable_sid_fastpaths`
 option leaves the projection choice unchanged.
@@ -409,6 +409,20 @@ FP16 and BF16 FULL Decode graphs can bind attention outputs independently of
 the suffix layout. Shorter views require a constant beam width divisible by
 32 and a three- or four-stage schedule. Keep the default xLLM setting. Trie
 tables already use the standard Beam decision path.
+
+On the experimental Ascend branch, set
+`additional_config={"ascend_gr": {"enable_sparse_trie": True}}` for five-
+or six-stage `constraint_trie_v1` catalogs. This does not change projection.
+The worker uses the ranks from the standard Beam decision to carry root-local
+CSR edge indices into the next stage. A new Prefill starts at the root.
+Losing the cursor falls back to prefix traversal until the next session.
+Three- and four-stage catalogs keep their existing selectors.
+
+When at most four children per parent need to be retained, the kernel
+scans the actual child span. Larger selections use a stable sort of the
+current layer, which can still have padding. Both paths normalize scores
+over the same logits window as the default selector. Compare the two modes
+with identical projection settings and root assignments.
 See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
 
 ### User-history KV residency
