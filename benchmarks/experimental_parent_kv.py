@@ -113,7 +113,10 @@ class Experiment:
             if self.fused and live + 1 == history.storage.shape[-2]:
                 _, binding = self.bindings[id(history)]
                 assert parents.shape == binding.parents.shape
-                binding.parents.copy_(parents)
+                # The capture manager allocates its inputs in inference mode.
+                # The host sampler may run outside that context.
+                with torch.inference_mode():
+                    binding.parents.copy_(parents)
                 self.advances += 1
             else:
                 advance(history, parents, live)
@@ -213,7 +216,8 @@ class SelectionGraph:
                     with torch.npu.graph(graph):
                         sample(probe)
                 if backup is not None:
-                    history.storage.copy_(backup)
+                    with torch.inference_mode():
+                        history.storage.copy_(backup)
                 torch.npu.synchronize()
                 self.stages[key] = (graph, signature, staged, temperature, probe.beams)
                 print(
