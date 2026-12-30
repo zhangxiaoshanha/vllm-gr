@@ -9,6 +9,7 @@ No session may overlap another. Invalid coverage aborts the benchmark.
 """
 
 import argparse
+import copy
 import hashlib
 import itertools
 import json
@@ -133,6 +134,114 @@ class Experiment:
         stack.enter_context(patch.object(CompactHistory, "advance", route))
 
 
+class SelectionGraph:
+    """Isolate host launch cost with the regular Trie and parent gather unchanged.
+
+    This single-worker benchmark keeps one catalog and a fixed schedule. Replay
+    scopes end before result packing, the host copy and request retirement.
+    """
+
+    def __init__(self):
+        self.fused = False
+        self.advances = self.replays = 0
+        self.stages = {}
+
+    def switch(self, fused):
+        self.fused = fused
+
+    def close(self):
+        torch.npu.synchronize()
+        for graph, *_ in self.stages.values():
+            graph.reset()
+        self.stages.clear()
+
+    def install(self, stack):
+        from vllm_gr.platforms.npu import beam_runner as runner
+
+        sample = runner.AscendBeamExecution._sample_stage
+
+        def run(execution):
+            if not self.fused:
+                return sample(execution)
+            meta, view, scores, use_xllm = execution.pending
+            assert execution._rejected_stage is None and not use_xllm
+            assert execution._active_backend is not None and not any(execution.trie_ids)
+            assert meta.beam_params.max_tokens in (3, 4)
+            assert meta.beam_params.ignore_stop_tokens
+            temp = execution._temperatures
+            step = meta.stage_index
+            key = view.batch_size, step
+            prev = execution.beams
+            history = execution._compact_history
+            assert (prev is None) == (step == 0)
+            assert not step or history is not None
+            # Captured output banks alternate with the previous state. Only
+            # replay with identical backing storage, layout, roots and version.
+            signature = (
+                id(execution.runner.beam_workspace),
+                id(execution._active_backend),
+                tuple(execution.trie_ids),
+                id(history),
+                view.output_width,
+                view.candidate_top_k,
+                tuple(scores.shape),
+                scores.dtype,
+                tuple(temp.shape),
+                temp.dtype,
+                tuple(
+                    x.data_ptr()
+                    for x in (prev.sequences, prev.scores, prev.parent_history, prev.valid_mask)
+                    if x is not None
+                )
+                if prev is not None
+                else (),
+            )
+            if key not in self.stages:
+                start = time.perf_counter()
+                probe = copy.copy(execution)
+                staged = scores.clone()
+                temperature = temp.clone()
+                probe.pending = (meta, view, staged, False)
+                probe._temperatures = temperature
+                graph = torch.npu.NPUGraph()
+                # Capture a previously warmed shape. Preserve the short prefix
+                # if a backend executes the reorder while recording.
+                backup = history.storage.clone() if step and not meta.is_last_stage else None
+                torch.npu.synchronize()
+                memory = torch.npu.memory_reserved()
+                with patch.object(probe, "_terminal", lambda *_: None):
+                    with torch.npu.graph(graph):
+                        sample(probe)
+                if backup is not None:
+                    history.storage.copy_(backup)
+                torch.npu.synchronize()
+                self.stages[key] = (graph, signature, staged, temperature, probe.beams)
+                print(
+                    "SELECT_CAPTURE",
+                    key,
+                    round(time.perf_counter() - start, 4),
+                    torch.npu.memory_reserved() - memory,
+                    flush=True,
+                )
+            graph, sig, staged, temperature, state = self.stages[key]
+            assert sig == signature, (key, sig, signature)
+            staged.copy_(scores)
+            temperature.copy_(temp)
+            graph.replay()
+            execution.pending = None
+            execution.beams = state
+            execution.previous = meta
+            output = runner.GRModelRunnerOutput.logical(view.request_ids)
+            if meta.is_last_stage:
+                self.replays += 1
+                return execution._terminal(meta, view, output)
+            if step == 0:
+                self.advances += 1
+            return runner.attach_stage_receipt(output, meta)
+
+        stack.enter_context(patch.object(runner.AscendBeamExecution, "_sample_stage", run))
+
+
 def micro():
     from types import SimpleNamespace
 
@@ -224,7 +333,7 @@ def compare(tmp_path, args):
     )
     path = tmp_path / "catalog.safetensors"
     path.write_bytes(data)
-    experiment = Experiment()
+    experiment = SelectionGraph() if args.selection_graph else Experiment()
     with ExitStack() as stack:
         experiment.install(stack)
         with GRLLM(
@@ -297,6 +406,8 @@ def compare(tmp_path, args):
                 assert len(values) == batch and all(len(x) == width for x in values)
                 return values, elapsed
 
+            if args.selection_graph:
+                stack.callback(experiment.close)
             plan = [1, 4]
             refs = {}
             before = stats()
@@ -336,7 +447,9 @@ def compare(tmp_path, args):
                                     b=batch,
                                     pair=pair,
                                     pos=pos,
-                                    arm="parent" if fused else "stock",
+                                    arm=("selection" if args.selection_graph else "parent")
+                                    if fused
+                                    else "stock",
                                     ms=scores,
                                 )
                             ),
@@ -349,6 +462,9 @@ def compare(tmp_path, args):
             assert after["full_dispatches"] - before["full_dispatches"] == runs * (depth - 1)
             assert after["replays"]["BSND"] - before["replays"]["BSND"] == runs
             assert experiment.advances == experiment.replays == fused_runs
+            if args.selection_graph:
+                assert len(experiment.stages) == 2 * depth
+                experiment.close()
             print("MODEL_OK", depth, width, runs, fused_runs, after["sid_decode"], flush=True)
             experiment.switch(False)
 
@@ -356,6 +472,7 @@ def compare(tmp_path, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--micro", action="store_true")
+    parser.add_argument("--selection-graph", action="store_true")
     parser.add_argument("--depth", choices=[3, 4], type=int, default=4)
     parser.add_argument("--width", choices=[32, 128], type=int, default=128)
     parser.add_argument("--reverse", action="store_true")
