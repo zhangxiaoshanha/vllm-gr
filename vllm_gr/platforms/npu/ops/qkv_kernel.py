@@ -103,6 +103,10 @@ def _split_qkv_norm_rope(
     suffix_v=None,
     step_ptr=None,
     STEPS: tl.constexpr = 0,
+    prev_k=None,
+    prev_v=None,
+    parent_ptr=None,
+    PARENT_WIDTH: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
@@ -223,6 +227,17 @@ def _split_qkv_norm_rope(
                 input_ptr + rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :]
             )
             tl.store(v_ptr + rows[:, None] * KV_SIZE + kv_cols[None, :], values)
+            if PARENT_WIDTH:
+                # Terminal graph only. The source remains read-only for all
+                # children, including repeated parents in the same tile.
+                p = tl.load(parent_ptr + rows).to(tl.int32)
+                src_row = (rows // PARENT_WIDTH) * PARENT_WIDTH + p
+                old_cols = tl.arange(0, KV_SIZE * (STEPS - 1))
+                src = src_row[:, None] * (KV_SIZE * (STEPS - 1)) + old_cols[None, :]
+                dst_col = old_cols + (old_cols // ((STEPS - 1) * HEAD_DIM)) * HEAD_DIM
+                dst = rows[:, None] * (KV_SIZE * STEPS) + dst_col[None, :]
+                tl.store(suffix_k + dst, tl.load(prev_k + src))
+                tl.store(suffix_v + dst, tl.load(prev_v + src))
             if (slot >= 0) & (slot < STEPS):
                 head_rows = tl.arange(0, ROW_TILE * KV_HEADS)
                 base = iteration * ROW_TILE * KV_SIZE * STEPS + slot * HEAD_DIM
@@ -353,6 +368,8 @@ def fused_qkv_rmsnorm_rope(
     if dest is not None:
         name, sk, sv, step = dest
         extra = dict(suffix_k=sk, suffix_v=sv, step_ptr=step, STEPS=sk.shape[3])
+        if hasattr(binding, "parent_inputs"):
+            extra.update(binding.parent_inputs(name))
     _split_qkv_norm_rope[(grid, 1, 1)](
         qkv,
         q,
