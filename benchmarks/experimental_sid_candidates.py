@@ -29,9 +29,22 @@ class Selection:
         self.calls = {}
         self.step = 0
 
-    def install(self, stack):
+    def install(self, stack, stable):
         from vllm_gr.platforms.npu.gr.beam import constraints as module
 
+        if stable:
+            from experimental_sid_rank import ordered
+
+            from vllm_gr.platforms.npu.gr.beam import narrow_trie
+
+            regular = narrow_trie.select_narrow_trie
+
+            def route(logits, metadata, levels, projection):
+                if self.arm == "ordered" and self.step:
+                    return ordered(logits, metadata, levels, projection)
+                return regular(logits, metadata, levels, projection)
+
+            stack.enter_context(patch.object(narrow_trie, "select_narrow_trie", route))
         backend_type = module.AscendConstraintBackend
         native = backend_type.select_request
         order = module._select_legal_columns
@@ -55,6 +68,9 @@ class Selection:
             if not counts[self.step]:
                 print("SHAPE", self.arm, self.step, tuple(values.shape), k, flush=True)
             counts[self.step] += 1
+            if self.arm == "ordered" and self.step:
+                assert values.dtype == torch.bool and columns.shape[1] == k
+                return columns, values
             if self.arm == "direct" and self.step:
                 assert columns.shape[1] == k
                 valid = torch.isfinite(values)
@@ -96,7 +112,7 @@ def compare(tmp_path, args):
     path.write_bytes(data)
     experiment = Selection(depth, width)
     with ExitStack() as stack:
-        experiment.install(stack)
+        experiment.install(stack, args.stable)
         with GRLLM(
             model=model,
             dtype=dtype,
@@ -169,7 +185,7 @@ def compare(tmp_path, args):
 
             plan = [1, 4]
             refs = {}
-            arms = ["stock", "bounded", "direct"]
+            arms = ["stock", "bounded", "ordered" if args.stable else "direct"]
             before = stats()
             print(
                 "BASE", digest, hashlib.sha256(data).hexdigest(), before["sid_decode"], flush=True
@@ -248,6 +264,7 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--stable", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(Path(directory), args)
