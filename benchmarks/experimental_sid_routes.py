@@ -63,6 +63,59 @@ def unary(logits, nodes, level, mapping):
     return ids, edges, mask
 
 
+def plan_buckets(layers, width):
+    """Choose a common cutoff once per static catalog, outside timed selection.
+
+    Each request uses one root and contains each live prefix at most once.
+    At most 'slots' beams per request can exceed 'cut', even after pruning.
+    """
+    sizes = [sorted(off.diff().cpu().tolist(), reverse=True) for off, _, _ in layers]
+    max_degree = max(row[0] for row in sizes)
+    best = (width * max_degree, max_degree, 0)
+    for slots in range(1, min(8, width - 1) + 1):
+        cut = max((row[slots] if len(row) > slots else 0) for row in sizes)
+        if cut:
+            best = min(best, (width * cut + slots * max_degree, cut, slots))
+    return best[1:]
+
+
+def bucketed(logits, nodes, level, mapping, k, width, plan):
+    """Stable per-parent selection. Full-window normalization remains unchanged."""
+    off, tok, cols = level
+    cut, slots = plan
+    assert slots and cut < len(cols) and k <= len(cols)
+    safe = nodes.clamp_min(0)
+    start = off.index_select(0, safe)
+    size = (off.index_select(0, safe + 1) - start).masked_fill(nodes < 0, 0)
+    # topk only allocates distinct work rows. Extra slots process ordinary
+    # rows again. Their results are identical and never affect tie breaking.
+    wide = torch.topk((size > cut).view(-1, width).float(), slots, dim=1, sorted=False).indices
+    base = torch.arange(wide.shape[0], device=logits.device, dtype=wide.dtype)
+    rows = (wide + base[:, None] * width).flatten()
+
+    def rank(x, begin, counts, columns):
+        valid = columns < counts[:, None]
+        indices = (begin[:, None] + columns).masked_fill(~valid, 0)
+        tokens = tok.index_select(0, indices.flatten())
+        local = mapping.index_select(0, tokens).view_as(indices)
+        values = x.gather(1, local.long()).float()
+        values.masked_fill_(~valid | ~torch.isfinite(values), -torch.inf)
+        scores, order = torch.sort(values, dim=1, descending=True, stable=True)
+        ok = torch.isfinite(scores[:, :k])
+        return local.gather(1, order[:, :k]).masked_fill(~ok, 0), ok.contiguous()
+
+    ids, valid = rank(logits, start, size, cols[:cut])
+    if cut < k:
+        ids = torch.nn.functional.pad(ids, (0, k - cut))
+        valid = torch.nn.functional.pad(valid, (0, k - cut))
+    big, mask = rank(
+        logits.index_select(0, rows), start.index_select(0, rows), size.index_select(0, rows), cols
+    )
+    ids.index_copy_(0, rows, big)
+    valid.index_copy_(0, rows, mask)
+    return ids, valid
+
+
 class Routes:
     def __init__(self, depth, width):
         self.depth, self.width = depth, width
@@ -95,6 +148,7 @@ class Routes:
                 )
             )
         assert len(self.levels) == self.depth
+        self.plan = plan_buckets([levels[-1] for levels in backend._trie_levels], self.width)
 
     def install(self, stack):
         from vllm_gr.platforms.npu.gr.beam import constraints as c
@@ -121,7 +175,21 @@ class Routes:
                 first = 0
             else:
                 assert self.phase + 1 == step and len(self.nodes) == logits.shape[0]
-                if self.arm == "unary" and len(self.levels[step][2]) == 1:
+                if self.arm == "buckets" and step == self.depth - 1 and self.plan[1]:
+                    self.phase = step
+                    ids, mask = bucketed(
+                        logits,
+                        self.nodes,
+                        self.levels[step],
+                        projection.token_to_column[step],
+                        min(md.top_k, len(self.levels[step][2])),
+                        self.width,
+                        self.plan,
+                    )
+                    return c._score_catalog(
+                        logits, ids, mask, md.temperatures, projection.stage_token_ids[step]
+                    )
+                if self.arm in ("unary", "buckets") and len(self.levels[step][2]) == 1:
                     self.phase = step
                     ids, self.edges, mask = unary(
                         logits, self.nodes, self.levels[step], projection.token_to_column[step]
@@ -146,7 +214,7 @@ class Routes:
                     live = matched.any(dim=1)
                     nodes = ix.masked_fill(~matched, 0).amax(dim=1)
             k = md.top_k
-            if self.arm in ("slim", "unary") and step:
+            if self.arm in ("slim", "unary", "buckets") and step:
                 k = min(k, cols.numel())
             local = projection.token_to_column[step].index_select(0, ids.flatten()).view_as(ids)
             vals = logits.gather(1, local.long()).float()
@@ -177,7 +245,7 @@ class Routes:
                 output_width=output_width,
                 workspace=workspace,
             )
-            if self.arm in ("cursor", "slim", "unary") and self.phase < self.depth - 1:
+            if self.arm in ("cursor", "slim", "unary", "buckets") and self.phase < self.depth - 1:
                 assert self.edges.shape == tokens.shape
                 _, _, order = workspace.scores_view(
                     batch_size, 1 if prev is None else prev.width, tokens.shape[1]
@@ -281,7 +349,7 @@ def compare(tmp_path, args):
             def stats():
                 return llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
 
-            modes = ["stock", "merged", "cursor", "slim", "unary"]
+            modes = ["stock", "merged", "cursor", "slim", "unary", "buckets"]
             before = stats()
             experiment.calls.clear()
             print("BASE", digest, hashlib.sha256(data).hexdigest(), flush=True)
@@ -326,7 +394,7 @@ def compare(tmp_path, args):
                         call(mode, j)
                 print("CHECKS_OK", layout, flush=True)
                 for n in range(args.rounds):
-                    for pos, index in enumerate([0, 1, 4, 2, 3][:: (-1 if args.reverse else 1)]):
+                    for pos, index in enumerate([0, 1, 5, 2, 4, 3][:: (-1 if args.reverse else 1)]):
                         mode = modes[(index + n) % len(modes)]
                         values = [call(mode, (j + n) % 4) for j in range(args.samples)]
                         print(
@@ -349,7 +417,9 @@ def compare(tmp_path, args):
             print("COUNTS", experiment.calls, before["replays"], after["replays"], flush=True)
             for mode in modes[1:]:
                 assert experiment.calls[mode] == [total // len(modes)] * depth
-            assert experiment.unary_calls == (total // len(modes)) * (depth - 2)
+            assert experiment.unary_calls == 2 * (total // len(modes)) * (depth - 2)
+            print("BUCKET_PLAN", experiment.plan, flush=True)
+            assert experiment.plan[1] > 0
             assert after["fallbacks"] == before["fallbacks"]
             assert after["full_dispatches"] - before["full_dispatches"] == total * (depth - 1)
             assert after["replays"]["TND"] - before["replays"]["TND"] == total
@@ -362,7 +432,7 @@ if __name__ == "__main__":
     parser.add_argument("--depth", choices=[5, 6], type=int, required=True)
     parser.add_argument("--width", choices=[32, 128], type=int, default=128)
     parser.add_argument("--samples", type=int, default=8)
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
