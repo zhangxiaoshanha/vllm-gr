@@ -234,10 +234,22 @@ def _split_qkv_norm_rope(
                 src_row = (rows // PARENT_WIDTH) * PARENT_WIDTH + p
                 old_cols = tl.arange(0, KV_SIZE * (STEPS - 1))
                 src = src_row[:, None] * (KV_SIZE * (STEPS - 1)) + old_cols[None, :]
-                dst_col = old_cols + (old_cols // ((STEPS - 1) * HEAD_DIM)) * HEAD_DIM
-                dst = rows[:, None] * (KV_SIZE * STEPS) + dst_col[None, :]
-                tl.store(suffix_k + dst, tl.load(prev_k + src))
-                tl.store(suffix_v + dst, tl.load(prev_v + src))
+                # Each head owns one contiguous history interval. Keep the
+                # pitch in the outer dimension, as in the current-slot store.
+                head = tl.arange(0, ROW_TILE * KV_HEADS)
+                col = tl.arange(0, (STEPS - 1) * HEAD_DIM)
+                offset = iteration * ROW_TILE * KV_SIZE * STEPS
+                dst = head[:, None] * (STEPS * HEAD_DIM) + col[None, :]
+                old_k = tl.load(prev_k + src)
+                old_v = tl.load(prev_v + src)
+                tl.store(
+                    suffix_k + offset + dst,
+                    old_k.reshape(ROW_TILE * KV_HEADS, (STEPS - 1) * HEAD_DIM),
+                )
+                tl.store(
+                    suffix_v + offset + dst,
+                    old_v.reshape(ROW_TILE * KV_HEADS, (STEPS - 1) * HEAD_DIM),
+                )
             if (slot >= 0) & (slot < STEPS):
                 head_rows = tl.arange(0, ROW_TILE * KV_HEADS)
                 base = iteration * ROW_TILE * KV_SIZE * STEPS + slot * HEAD_DIM
