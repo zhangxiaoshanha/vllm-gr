@@ -81,9 +81,7 @@ def run(k, step, dtype):
     for center in [False, True]:
         tokens, lp, mask = linked(x, md, levels, projection, prev, cum, center)
         assert torch.equal(ref.token_ids, tokens) and torch.equal(ref.valid_mask, mask)
-        torch.testing.assert_close(
-            ref.logprobs, lp, equal_nan=True, rtol=0, atol=1e-6 if center and device == "cpu" else 0
-        )
+        torch.testing.assert_close(ref.logprobs, lp, equal_nan=True, rtol=0, atol=0)
         test, p = finish(prev, tokens, cum, 2, 8, ws)
         assert torch.equal(native.sequences, test.sequences) and torch.equal(parents, p)
         assert torch.equal(native.valid_mask, test.valid_mask)
@@ -92,7 +90,7 @@ def run(k, step, dtype):
             test.scores,
             equal_nan=True,
             rtol=0,
-            atol=1e-6 if center and device == "cpu" else 0,
+            atol=0,
         )
 
 

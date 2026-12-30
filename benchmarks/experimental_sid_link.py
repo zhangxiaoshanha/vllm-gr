@@ -71,7 +71,13 @@ def normalize(x, temps):
         max(8, triton.next_power_of_2(w)),
         32,
     )
-    return buf.div_(div).log_softmax(dim=1), maxima
+    buf.div_(div)
+    if x.device.type == "cpu":
+        # Match window_log_softmax's CPU reduction in interpreter checks.
+        normalizer = buf.exp().sum(dim=1, keepdim=True, dtype=torch.float64).log_()
+        normalizer.masked_fill_(maxima == torch.inf, torch.nan)
+        return buf.sub_(normalizer), maxima
+    return buf.log_softmax(dim=1), maxima
 
 
 @triton.jit
