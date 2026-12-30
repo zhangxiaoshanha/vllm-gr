@@ -137,6 +137,54 @@ class Experiment:
         stack.enter_context(patch.object(CompactHistory, "advance", route))
 
 
+class ParentLimit:
+    """Benchmark a smaller candidate matrix without changing the retained beam.
+
+    The single-root fixed schedule guarantees W parents and W survivors at all
+    decode stages. Reduce only the rectangular padding before Beam advance.
+    """
+
+    def __init__(self, depth, width):
+        self.depth = depth
+        self.width = width
+        self.fused = False
+        self.calls = [0] * depth
+        self.advances = self.replays = 0
+
+    def switch(self, fused):
+        self.fused = fused
+
+    def install(self, stack):
+        from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
+
+        select = AscendConstraintBackend.select_request
+
+        def run(backend, logits, request):
+            if not self.fused:
+                return select(backend, logits, request)
+            step = request.step
+            assert len(backend._trie_levels) == 1 and request.top_k == self.width
+            levels = backend._trie_levels[0]
+            assert len(levels) == self.depth
+            if step:
+                degree = levels[step][2].numel()
+                limit = min(request.top_k, degree)
+                assert limit >= 1 and logits.shape[0] % self.width == 0
+                if limit < request.top_k:
+                    request = replace(request, top_k=limit)
+                self.replays += int(step == self.depth - 1)
+            else:
+                self.advances += 1
+            if self.calls[step] == 0:
+                print("PARENT_LIMIT", step, request.top_k, self.width, flush=True)
+            self.calls[step] += 1
+            result = select(backend, logits, request)
+            assert result.token_ids.shape == (logits.shape[0], request.top_k)
+            return result
+
+        stack.enter_context(patch.object(AscendConstraintBackend, "select_request", run))
+
+
 class SelectionGraph:
     """Isolate host launch cost with the regular Trie and parent gather unchanged.
 
@@ -337,7 +385,12 @@ def compare(tmp_path, args):
     )
     path = tmp_path / "catalog.safetensors"
     path.write_bytes(data)
-    experiment = SelectionGraph() if args.selection_graph else Experiment()
+    if args.limit_children:
+        experiment, trial = ParentLimit(depth, width), "bounded"
+    elif args.selection_graph:
+        experiment, trial = SelectionGraph(), "selection"
+    else:
+        experiment, trial = Experiment(), "parent"
     with ExitStack() as stack:
         experiment.install(stack)
         with GRLLM(
@@ -451,9 +504,7 @@ def compare(tmp_path, args):
                                     b=batch,
                                     pair=pair,
                                     pos=pos,
-                                    arm=("selection" if args.selection_graph else "parent")
-                                    if fused
-                                    else "stock",
+                                    arm=trial if fused else "stock",
                                     ms=scores,
                                 )
                             ),
@@ -466,6 +517,8 @@ def compare(tmp_path, args):
             assert after["full_dispatches"] - before["full_dispatches"] == runs * (depth - 1)
             assert after["replays"]["BSND"] - before["replays"]["BSND"] == runs
             assert experiment.advances == experiment.replays == fused_runs
+            if args.limit_children:
+                assert experiment.calls == [fused_runs] * depth
             if args.selection_graph:
                 assert len(experiment.stages) == 2 * depth
                 experiment.close()
@@ -476,7 +529,9 @@ def compare(tmp_path, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--micro", action="store_true")
-    parser.add_argument("--selection-graph", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selection-graph", action="store_true")
+    mode.add_argument("--limit-children", action="store_true")
     parser.add_argument("--depth", choices=[3, 4], type=int, default=4)
     parser.add_argument("--width", choices=[32, 128], type=int, default=128)
     parser.add_argument("--reverse", action="store_true")
