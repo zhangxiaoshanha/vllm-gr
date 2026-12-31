@@ -111,13 +111,16 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             # Smaller captures can still be needed when TND padding must fit one request.
             tnd_buckets.update(bucket for bucket in legacy_buckets if bucket <= limit)
             self.buckets = tuple(sorted(tnd_buckets))
-            bsnd_buckets = tnd_buckets | legacy_buckets
+            # A fixed-width Decode can exclude a configured batch. Validate
+            # its original bucket before filtering shapes that cannot run.
+            configured_limit = min(max_tokens, max(settings.batch_sizes) * self.max_kvlen)
+            bsnd_buckets = tnd_buckets | legacy_buckets | {
+                min(value, configured_limit) for value in configured
+            }
             self.bsnd_specs = tuple(
                 (tokens, batch)
-                for tokens, batch in parse_bsnd_specs(
-                    settings.bsnd_specs, bsnd_buckets, batches=self.batch_sizes
-                )
-                if tokens // batch <= self.max_kvlen
+                for tokens, batch in parse_bsnd_specs(settings.bsnd_specs, bsnd_buckets)
+                if batch in self.batch_sizes and tokens // batch <= self.max_kvlen
             )
         else:
             self.buckets = ()

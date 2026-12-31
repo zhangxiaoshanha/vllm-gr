@@ -13,6 +13,7 @@ from vllm_gr.config.models import (
 )
 from vllm_gr.engine.startup import building_offline_llm
 from vllm_gr.models import projection_capabilities
+from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
 from .options import beam_capacity
@@ -32,9 +33,11 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
     widths = gr.beam_graph_widths or ()
     if gr.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS:
         widths = ()  # The manager always includes the fixed deployment width.
+    scheduler = config.scheduler_config
+    logical_limit = min(beam_execution_batch_limit(scheduler), scheduler.max_num_batched_tokens)
     settings = GraphSettings(
-        max_batch=beam_capacity(gr, config.scheduler_config)[0],
-        batch_sizes=deployment.beam_batch_sizes,
+        max_batch=beam_capacity(gr, scheduler)[0],
+        batch_sizes=tuple(b for b in deployment.beam_batch_sizes if b <= logical_limit),
         prefill_kv_bound=deployment.prefill_kv_bound,
         steps=max(0, depth - 1),
         widths=widths,

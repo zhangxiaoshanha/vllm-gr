@@ -1013,7 +1013,7 @@ def test_trie_graph_shapes_use_catalog_depth(graph_module: Any, depth: int, tmp_
         prefill=True,
         beam_batch_sizes=[1, 4],
         prefill_token_buckets=[12],
-        npu_bsnd_capture_specs="12,4",
+        npu_bsnd_capture_specs="12,1;12,4",
         **settings,
     )
     assert limited.batch_sizes == ((1, 4) if depth == 3 else (1,))
