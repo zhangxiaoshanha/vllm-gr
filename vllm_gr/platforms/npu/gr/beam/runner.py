@@ -23,6 +23,7 @@ from vllm_ascend_native.worker.async_output import (
     AscendAsyncBeamOutput,
     BeamOutputHandler,
 )
+from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.constraints.backend import HostRoots, SelectionRequest, result_from_output
 from vllm_gr.platforms.npu.gr.options import (
@@ -89,6 +90,8 @@ def _suffix_shapes(
     live: int,
     banks: list[tuple[int, ...]],
     resize: list[tuple[int, ...]] | None = None,
+    *,
+    fixed_width: bool = False,
 ) -> _SuffixShapes:
     """Keep narrower projections only when a phase needs more suffix storage."""
 
@@ -101,6 +104,10 @@ def _suffix_shapes(
                 missing.append(size - credit)
             credit = max(0, credit - size)
         return tuple(missing)
+
+    if fixed_width:
+        # A fixed-width request never resizes or enters a narrower eager bank.
+        return (_SuffixProfile(len(required) - 1, shortfall(required[-1])),)
 
     profiles = []
     selection_peak = resize_peak = eager_peak = -1
@@ -311,6 +318,7 @@ class AscendBeamExecution:
             max_tokens = gr.beam_max_decode_steps
         if max_tokens < 2:
             return {}
+        fixed_width = constrained and max_tokens not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
         k = max(1, k)
         row_bytes = self._suffix_bank_row_bytes(steps)
         budget = scheduler.max_num_batched_tokens
@@ -319,7 +327,7 @@ class AscendBeamExecution:
             if batch > max_batch:
                 continue
             max_width = min(width_limit, budget // batch)
-            if max_width <= 0:
+            if max_width <= 0 or (fixed_width and max_width < width_limit):
                 continue
             target_limit = min(max_width, k ** (max_tokens - 1))
             # Each uncaptured bank owns one int64 offset per request.
@@ -339,16 +347,16 @@ class AscendBeamExecution:
                 terminal = step == max_tokens - 1
                 selection = banks[: limit + 1]
                 reorder: list[tuple[int, ...]] = [()] * (limit + 1)
-                for width in range(1, limit + 1):
+                for width in range(limit if fixed_width else 1, limit + 1):
                     if not terminal or width <= previous_limit:
                         selection[width] += (batch * width * row_bytes,)
-                    if not terminal:
+                    if not terminal and not fixed_width:
                         resized = largest[min(target_limit, width * k)]
                         if resized == banks[width]:
                             resized = largest[width - 1]
                         reorder[width] = banks[width] + resized
                 requirements[step, batch] = _suffix_shapes(
-                    selection, live, banks, None if terminal else reorder
+                    selection, live, banks, None if terminal else reorder, fixed_width=fixed_width
                 )
                 previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements

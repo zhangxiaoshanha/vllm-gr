@@ -10,7 +10,11 @@ import torch
 from vllm_ascend_native.beam.state import BeamState, advance_beams
 from vllm_ascend_native.ops.xllm.beam import select_xllm_beams, supports_xllm_beam
 from vllm_gr.config import resolve_candidate_width
-from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
+from vllm_gr.config.beam_widths import (
+    SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS,
+    request_width_schedules,
+    stage_candidate_width,
+)
 from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.versioned_table import current_backend
@@ -106,6 +110,9 @@ def _stage_shapes(gr, scheduler, backend, step, k):
     """Return the largest reachable (input rows, batch) for each admitted batch."""
     max_batch, capacity = beam_capacity(gr, scheduler)
     budget = min(capacity, backend.info.max_rows)
+    if gr.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS:
+        # An oversized batch cannot enter a fixed-width Decode at a smaller W.
+        max_batch = min(max_batch, budget // gr.beam_max_width)
     # A projection consumes the preceding winners, never this stage's outputs.
     # Start with one Prefill row per request and allow each step to grow by K.
     return [
