@@ -173,12 +173,13 @@ def test_trie_profile_covers_widest_root_at_each_step(
         device=device,
         profile_full_logits=lambda rows: torch.zeros(rows, 16),
         beam_execution=SimpleNamespace(
+            selection_inputs=lambda *_: {},
             gr_config=GRConfig(
                 deployment=DeploymentOptions(
                     beam_width=(4,) * 4, candidate_width=(4,) * 4, beam_batch_sizes=(4,)
                 ),
                 beam_max_decode_steps=4,
-            )
+            ),
         ),
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),

@@ -129,12 +129,16 @@ def test_session_inputs_share_one_buffer(
 
 
 @pytest.mark.parametrize("length", [7, 129])  # type: ignore[misc]
-def test_reload_credits_packed_session_inputs(native: SimpleNamespace, length: int) -> None:
+def test_packed_session_input_budget(
+    native: SimpleNamespace, length: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import weakref
 
     from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.gr.beam.warmup import _profile_constraint_selection
 
     config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=128),
         model_config=SimpleNamespace(
             max_model_len=length + 3,
             dtype=torch.float16,
@@ -143,10 +147,37 @@ def test_reload_credits_packed_session_inputs(native: SimpleNamespace, length: i
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=512),
     )
     runner = native.AscendModelRunner(config, torch.device("cpu"))
-    _prepare_cpu_runner(runner)
     execution = runner.beam_execution = native.AscendBeamExecution(
         runner, GRConfig(beam_max_width=4), {}
     )
+    # Startup has no KV bank and must not borrow a reload's suffix budget.
+    live: list[weakref.ReferenceType[torch.Tensor]] = []
+    snapshots = []
+    empty = torch.empty
+
+    def allocate(*args: Any, **kwargs: Any) -> torch.Tensor:
+        buf = empty(*args, **kwargs)
+        if buf.dtype == torch.uint8:
+            live.append(weakref.ref(buf))
+        return buf
+
+    def select(logits: torch.Tensor, meta: Any, roots: Any) -> None:
+        if logits.shape[0] == 8:
+            snapshots.append(tuple(t.nbytes for ref in live if (t := ref()) is not None))
+
+    runner.profile_full_logits = lambda rows: torch.zeros(rows, 16)
+    backend = SimpleNamespace(
+        info=SimpleNamespace(max_top_k=4, max_rows=8, table_metadata=SimpleNamespace(trie_count=1)),
+        profile_roots=(0, 0, 0),
+        stage_projection=None,
+        trie_profile_routes=lambda step, rows, batches: [(0,) * rows],
+        select_for_rows=select,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", allocate)
+        _profile_constraint_selection(runner, backend)
+    _prepare_cpu_runner(runner)
+    config.cache_config.block_size = 1  # The initialized cache takes precedence.
     idle = execution.suffix_memory_budget()
     params = SimpleNamespace(max_tokens=3, beam_width=4, dynamic_beam_widths=None, temperature=1.0)
     execution._prepare_session_inputs(
@@ -165,21 +196,27 @@ def test_reload_credits_packed_session_inputs(native: SimpleNamespace, length: i
     table = runner._upload_batch(batch, (length - 1, 2 * length - 1))[-1]
     temp = execution._temperatures
     packed = table.untyped_storage().nbytes()
-    assert idle.selection_inputs(runner, 2, temp.nbytes) == (
-        packed,
-        temp.untyped_storage().nbytes() - temp.nbytes,
-    )
+    positions = {2: sum(pos.numel() for pos in execution._decode_positions)}
+    temperature_bytes = temp.nbytes
+
+    def missing_blocks(budget: Any) -> tuple[int, ...]:
+        blocks = execution.selection_inputs(positions, temperature_bytes, budget)
+        return cast(tuple[int, ...], blocks[2])
+
+    expected = packed, temp.untyped_storage().nbytes() - temp.nbytes
+    assert snapshots == [expected] * len(execution._decode_positions)
+    assert missing_blocks(idle) == expected
     execution._prepare_prefix_table(ids, batch.block_tables, table)
     retained = execution.suffix_memory_budget()
-    assert not retained.selection_inputs(runner, 2, temp.nbytes)
+    assert not missing_blocks(retained)
 
     # Reordering and refreshing both detach the page table from the packed upload.
     execution._prepare_prefix_table(ids[::-1], batch.block_tables, table)
     missing = packed - table.nbytes - temp.nbytes
-    assert sum(execution.suffix_memory_budget().selection_inputs(runner, 2, temp.nbytes)) == missing
+    assert sum(missing_blocks(execution.suffix_memory_budget())) == missing
     execution._prepare_prefix_table(ids, batch.block_tables, table)
     execution._refresh_prompt_table(((9,) * len(pages), pages))
-    assert sum(execution.suffix_memory_budget().selection_inputs(runner, 2, temp.nbytes)) == missing
+    assert sum(missing_blocks(execution.suffix_memory_budget())) == missing
 
     refs = weakref.ref(table), weakref.ref(temp)
     del table, temp
