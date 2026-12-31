@@ -175,6 +175,39 @@ def test_versioned_table_reload_switches_without_prepare_or_publish() -> None:
 
 
 @pytest.mark.l1
+def test_failed_retirement_fence_keeps_core_and_worker_on_previous_trie(
+    reload_platform: SimpleNamespace,
+) -> None:
+    core = Core()
+    old, rejected, new = _backend(), _backend(), _backend()
+    fence = Mock(side_effect=[RuntimeError("retirement fence"), None])
+    table = VersionedConstraintTable(
+        old,
+        loader=Mock(side_effect=[rejected, new]),
+        retention_seconds=0,
+        before_release=fence,
+    )
+
+    def rpc(name: str, args: tuple[str, str]) -> None:
+        assert name == "reload_trie"
+        table.reload(*args)
+
+    core.model_executor.collective_rpc = rpc
+    failure = reload_trie(core, "/tries/v2/table", "v2")
+    assert not failure["ok"] and failure["error_type"] == "reload_failed"
+    assert service_status(core).trie_version == "v1"
+    assert table.current is old
+    rejected.close.assert_called_once()
+    old.close.assert_not_called()
+    assert reload_trie(core, "/tries/v1/table", "v1")["ok"]
+    assert table.current is old
+    assert reload_trie(core, "/tries/v2/table", "v2")["ok"]
+    assert service_status(core).trie_version == table.version == "v2"
+    assert table.current is new
+    old.close.assert_called_once()
+
+
+@pytest.mark.l1
 def test_reload_prepares_before_publication_and_retires_after_lease() -> None:
     old, rejected, new = _backend(), _backend(), _backend()
     prepare = Mock(side_effect=[MemoryError("prewarm"), None])
