@@ -65,7 +65,10 @@ Use one width entry per SID token in both schedules. Three-token Tries
 support the same varying widths as three-token tables. For example, use
 `beam_width: [4, 4, 4]` and `candidate_width: [4, 2, 1]` to retain four
 beams while reducing the number of candidates per parent. At depths four
-through six, keep each schedule constant across steps.
+through six, keep each schedule constant across steps. At least one configured
+batch must fit the scheduler and satisfy
+`batch_size * beam_width <= max_num_batched_tokens`. Startup and reload
+skip larger batches when sizing Prefill and Decode for these fixed widths.
 
 Set `max_decode_steps`
 to at least that depth. Startup and reload reject a different table depth.

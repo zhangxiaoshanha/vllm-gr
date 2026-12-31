@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
-from ..options import beam_capacity, candidate_capacity
+from ..options import beam_capacity, candidate_capacity, prefill_token_budget
 
 replay_error: type[Exception] = UserKVGraphReplayRejected
 
@@ -97,24 +97,16 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
 
 def profile_constraint_prefill(runner, backend) -> None:
     """Check eager Prefill with the incoming and retained weights resident."""
-    from vllm_gr.v1.beam.admission import beam_execution_batch_limit
-
     assert runner.beam_execution is not None
     scheduler = runner.vllm_config.scheduler_config
     # Admission reserves the full SID depth and schedules Prefill in one frame.
     prompt_limit = (
         runner.model_config.max_model_len - runner.beam_execution.gr_config.constraint_depth
     )
-    budget = scheduler.max_num_batched_tokens
-    scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
-    if scheduled:
-        budget = min(budget, scheduled)
-    limit = min(beam_execution_batch_limit(scheduler), budget)
-    sizes = runner.beam_execution.gr_config.deployment.beam_batch_sizes
-    batch = max((size for size in sizes if size <= limit), default=0)
-    if not batch or prompt_limit <= 0:
+    batch, _ = beam_capacity(runner.beam_execution.gr_config, scheduler)
+    if prompt_limit <= 0:
         return
-    total = min(budget, prompt_limit * batch)
+    total = min(prefill_token_budget(scheduler), prompt_limit * batch)
     projection = backend.stage_projection
     runner._profile_tokens(
         total,

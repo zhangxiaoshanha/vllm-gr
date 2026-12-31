@@ -593,6 +593,7 @@ def test_trie_native_eager_dispatch(
             get_vocab_size=lambda: 16,
             dtype=torch.float16,
             enforce_eager=False,
+            max_model_len=128,
             hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=128),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
@@ -601,7 +602,12 @@ def test_trie_native_eager_dispatch(
     with pytest.raises(ValueError, match="enforce_eager"):
         native.resolve_options(config)
     config.model_config.enforce_eager = True
+    config.model_config.max_model_len = depth
+    with pytest.raises(ValueError, match="prompt token"):
+        native.resolve_options(config)
+    config.model_config.max_model_len = depth + 1
     assert native.resolve_options(config) == {"stage_lm_head": False}
+    config.model_config.max_model_len = 128
     validate_gr_generation_budget(gr, depth)
     for steps in (depth - 1, depth + 1):
         with pytest.raises(ValueError, match="depth"):
@@ -1278,6 +1284,71 @@ def test_native_constraint_backend_admission(native: SimpleNamespace, backend: s
     else:
         with pytest.raises(ValueError, match="require backend: auto or platform"):
             native.resolve_options(config)
+
+
+@pytest.mark.parametrize("depth", [3, 4, 5, 6])  # type: ignore[misc]
+def test_trie_reload_uses_admitted_batches(
+    native: SimpleNamespace, tmp_path: Path, depth: int
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        TRIE_TABLE_FORMAT,
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.platforms.npu.gr.beam.provider import profile_constraint_prefill
+    from vllm_gr.platforms.npu.gr.beam.warmup import _stage_shapes, _warmup_shapes
+    from vllm_gr.platforms.npu.gr.options import beam_capacity
+
+    table = ConstraintTableSpec(
+        path=str(tmp_path / "catalog.safetensors"),
+        format=TRIE_TABLE_FORMAT,
+        max_top_k=128,
+        artifact_digest="sha256:" + "a" * 64,
+        tokenizer_digest="sha256:" + "b" * 64,
+    )
+
+    def config(sizes: tuple[int, ...]) -> GRConfig:
+        return GRConfig(
+            beam_max_decode_steps=6,
+            constraint=ConstraintConfig(ConstraintMode.TABLE, table),
+            deployment=DeploymentOptions(
+                beam_width=(128,) * depth, candidate_width=(128,) * depth, beam_batch_sizes=sizes
+            ),
+        )
+
+    scheduler = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=384)
+    backend = SimpleNamespace(info=SimpleNamespace(max_rows=512), stage_projection=None)
+    gr = config((1, 4))
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=scheduler),
+        model_config=SimpleNamespace(max_model_len=128),
+        beam_execution=SimpleNamespace(gr_config=gr),
+        _profile_tokens=Mock(),
+    )
+    profile_constraint_prefill(runner, backend)
+    shapes = _stage_shapes(gr, scheduler, backend, 1, 128)
+    warm = list(_warmup_shapes(gr, scheduler, SimpleNamespace(max_batch_size=4)))
+    if depth == 3:
+        assert beam_capacity(config((4,)), scheduler) == (4, 384)
+        assert (384, 4) in shapes
+        assert (4, (96,) * 3, (96,) * 3) in warm
+        runner._profile_tokens.assert_called_once_with(384, batch=4, logits_projection=None)
+    else:
+        with pytest.raises(ValueError, match="max_num_batched_tokens=384"):
+            beam_capacity(config((4,)), scheduler)
+        assert beam_capacity(gr, scheduler) == beam_capacity(config((1,)), scheduler) == (1, 128)
+        assert shapes == [(128, 1)]
+        assert warm == [(1, (128,) * depth, (128,) * depth)]
+        runner._profile_tokens.assert_called_once_with(128 - depth, batch=1, logits_projection=None)
+
+    scheduler.max_num_scheduled_tokens = 4
+    scheduler.max_num_batched_tokens = 512
+    assert beam_capacity(gr, scheduler) == (4, 512)
 
 
 def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNamespace) -> None:

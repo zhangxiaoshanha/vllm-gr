@@ -11,7 +11,7 @@ from vllm_ascend_native.beam.state import BeamState, advance_beams
 from vllm_ascend_native.ops.xllm.beam import select_xllm_beams, supports_xllm_beam
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS, runtime_constraint_table
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms.npu.gr.options import (
@@ -19,7 +19,6 @@ from vllm_gr.platforms.npu.gr.options import (
     candidate_capacity,
     use_xllm_decision,
 )
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 
@@ -27,17 +26,17 @@ from .candidates import select_sid_stage_candidates, select_unconstrained_candid
 def _warmup_shapes(gr, scheduler, workspace):
     deployment = gr.deployment
     budget = scheduler.max_num_batched_tokens
+    max_batch, _ = beam_capacity(gr, scheduler)
     batches = tuple(
-        b
-        for b in deployment.beam_batch_sizes
-        if b <= min(workspace.max_batch_size, beam_execution_batch_limit(scheduler), budget)
+        b for b in deployment.beam_batch_sizes if b <= min(workspace.max_batch_size, max_batch)
     )
     if not batches:
         return
     schedules = set()
     widths = deployment.beam_width
     dynamic, per_parent = request_width_schedules(widths, deployment.candidate_width)
-    steps = gr.beam_max_decode_steps
+    table = runtime_constraint_table(gr)
+    steps = gr.constraint_depth if table is not None and table.enabled else gr.beam_max_decode_steps
     if widths is None:
         width = min(gr.beam_max_width, resolve_candidate_width(gr))
         widths = candidates = (width,) * steps

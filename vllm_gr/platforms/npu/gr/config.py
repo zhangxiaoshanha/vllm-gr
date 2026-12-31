@@ -44,6 +44,11 @@ def resolve_options(config, *, model=None):
             raise ValueError("Native Ascend constraints require backend: auto or platform")
         if table.format == TRIE_TABLE_FORMAT and not config.model_config.enforce_eager:
             raise ValueError("Trie layout currently requires enforce_eager=True")
+        if (
+            table.format == TRIE_TABLE_FORMAT
+            and config.model_config.max_model_len <= gr.constraint_depth
+        ):
+            raise ValueError("Ascend Trie requires room for a prompt token before the SID sequence")
         assert table.max_top_k is not None
         candidate_width = resolve_candidate_width(gr)
         if candidate_width > table.max_top_k:
