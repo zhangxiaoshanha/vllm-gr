@@ -203,6 +203,25 @@ def test_trie_profile_covers_widest_root_at_each_step(
     assert (early,) * 12 + (current,) * 24 in backend.trie_profile_routes(2, 36, (3,))
     monkeypatch.setattr(backend, "_chunk", 3)
     assert (early,) * 4 + (current,) * 12 in backend.trie_profile_routes(2, 16, (4,))
+
+    # A shared reservation may group B2 W8 with B3 W5. Only the smaller
+    # shape can retain five earlier rows while running a full ten-row chunk.
+    from vllm_gr.platforms.npu.gr.beam import warmup
+
+    monkeypatch.setattr(backend, "_chunk", 10)
+    monkeypatch.setattr(warmup, "_stage_shapes", lambda *_: [(16, 2), (15, 3)])
+    observed = []
+    select = backend.select_for_rows
+
+    def record(logits: torch.Tensor, meta: ConstraintMetadata, roots: tuple[int, ...]) -> object:
+        if meta.current_step == 2:
+            observed.append(roots)
+        return select(logits, meta, roots)
+
+    monkeypatch.setattr(backend, "select_for_rows", record)
+    _profile_constraint_selection(runner, backend)
+    assert (early,) * 5 + (current,) * 10 in observed
+    assert (0,) * 8 + (1,) * 8 in observed
     backend.close()
 
 
