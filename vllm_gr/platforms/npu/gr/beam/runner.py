@@ -80,25 +80,6 @@ class SuffixMemoryBudget(NamedTuple):
     history: int
     inputs: tuple[torch.Tensor, ...] = ()
 
-    def selection_inputs(self, runner, batch: int, temperature_bytes: int) -> tuple[int, ...]:
-        """Reserve the two packed uploads retained by the prompt table and temperature."""
-        from ..options import prefill_token_budget
-
-        depth = runner.beam_execution.gr_config.constraint_depth
-        limit = runner.model_config.max_model_len - depth
-        total = min(prefill_token_budget(runner.vllm_config.scheduler_config), batch * limit)
-        if total < batch:
-            return ()
-        # Padding follows the longest prompt, including any cached prefix.
-        block = runner.kv_cache.block_size
-        pages = (limit + block - 1) // block
-        positions = sum(self.stage_shapes(i, batch)[0].width * batch for i in range(1, depth))
-        word = np.dtype(np.int64).itemsize
-        prefill = prefill_input_words(total, batch, pages) * word
-        session = _session_input_words(positions, batch) * word - temperature_bytes
-        credit = sum(view.untyped_storage().nbytes() for view in self.inputs)
-        return _shortfall((prefill, session), credit)
-
     @property
     def missing_bytes(self) -> int:
         return max((p.peak for shapes in self.shapes.values() for p in shapes), default=0)
@@ -386,6 +367,30 @@ class AscendBeamExecution:
                 )
                 previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements
+
+    def selection_inputs(self, positions_by_batch, temperature_bytes, budget=None):
+        """Reserve packed uploads at startup and credit pinned views during reload."""
+        from ..options import prefill_token_budget
+
+        config = self.runner.vllm_config
+        limit = config.model_config.max_model_len - self.gr_config.constraint_depth
+        if limit < 1:
+            return {}
+        tokens = prefill_token_budget(config.scheduler_config)
+        # The initial memory profile runs before the KV cache is allocated.
+        cache = self.runner.kv_cache
+        block = cache.block_size if cache is not None else config.cache_config.block_size
+        pages = (limit + block - 1) // block
+        word = np.dtype(np.int64).itemsize
+        views = budget.inputs if budget is not None else ()
+        credit = sum(view.untyped_storage().nbytes() for view in views)
+        blocks = {}
+        for batch, positions in positions_by_batch.items():
+            total = min(tokens, batch * limit)
+            prefill = prefill_input_words(total, batch, pages) * word
+            session = _session_input_words(positions, batch) * word - temperature_bytes
+            blocks[batch] = _shortfall((prefill, session), credit)
+        return blocks
 
     def suffix_memory_bytes(self):
         """Budget the reachable simultaneous suffix buffers."""

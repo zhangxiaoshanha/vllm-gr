@@ -243,6 +243,15 @@ def _profile_constraint_selection(
     workspace = getattr(runner, "beam_workspace", None)
     roots_by_step = backend.profile_roots
     depth = len(roots_by_step) or CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    stages = [_stage_shapes(gr, scheduler, backend, step, k) for step in range(depth)]
+    inputs = {}
+    if roots_by_step:
+        # All Decode positions share the temperature upload, even at Prefill.
+        positions: dict[int, int] = {}
+        for stage in stages[1:]:
+            for rows, batch in stage:
+                positions[batch] = positions.get(batch, 0) + rows
+        inputs = runner.beam_execution.selection_inputs(positions, temperatures.nbytes, budget)
 
     def reserve(blocks):
         return [torch.empty(size, dtype=torch.uint8, device=runner.device) for size in blocks]
@@ -267,17 +276,7 @@ def _profile_constraint_selection(
                 if count not in routes:
                     routes[count] = [(0,) * count]
         for rows, groups in routes.items():
-            inputs = ()
-            if roots_by_step and budget is not None:
-                inputs = max(
-                    (
-                        budget.selection_inputs(runner, b, temperatures.nbytes)
-                        for count, b in shapes
-                        if count == rows
-                    ),
-                    key=sum,
-                )
-            packed = reserve(inputs)
+            packed = reserve(max((inputs.get(b, ()) for n, b in shapes if n == rows), key=sum))
             reservation = reserve(selection)
             prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
             metadata = ConstraintMetadata(prefixes, temperatures, step, k)
@@ -319,8 +318,7 @@ def _profile_constraint_selection(
             del selected, logits, metadata, prefixes, reservation, packed
 
     def profile(step, weight=None):
-        shapes = _stage_shapes(gr, scheduler, backend, step, k)
-        for (selection, resize), group in _stage_profiles(shapes, budget, step).items():
+        for (selection, resize), group in _stage_profiles(stages[step], budget, step).items():
             profile_group(step, weight, group, selection, resize)
 
     # Startup covers a future return to the full head. During activation a
@@ -333,7 +331,7 @@ def _profile_constraint_selection(
         last = depth - 1
         if budget is not None and any(
             budget.stage_shapes(1, batch) != budget.stage_shapes(last, batch)
-            for _, batch in _stage_shapes(gr, scheduler, backend, 1, k)
+            for _, batch in stages[1]
         ):
             profile(1)
         profile(last)
