@@ -109,19 +109,29 @@ class VersionedConstraintTable:
         if version != self.version:
             # Unlike one-time preparation, capacity depends on what is resident
             # at each switch. Drop the duplicate before checking a rollback.
-            if self._validate_activation is not None:
-                leased = tuple(self.tables[v] for v in self._leases if v != version)
-                try:
+            previous = self.version
+            try:
+                if self._validate_activation is not None:
+                    leased = tuple(self.tables[v] for v in self._leases if v != version)
                     self._validate_activation((candidate, *leased))
-                except Exception:
-                    if not retained_version:
-                        candidate.close()
-                    raise
-            self._retired_at[self.version] = time.monotonic()
+                # A failed retirement fence must not publish a version that
+                # EngineCore will report as rejected. Leased tables drain later.
+                immediate = not self.retention_seconds and previous not in self._leases
+                if immediate:
+                    if self._before_release is not None:
+                        self._before_release()
+                    current.close()
+            except Exception:
+                if not retained_version:
+                    candidate.close()
+                raise
+            if immediate:
+                del self.tables[previous]
+            else:
+                self._retired_at[previous] = time.monotonic()
             self.tables[version] = candidate
             self.version = version
             self._retired_at.pop(version, None)
-        self._collect_expired()
         return candidate
 
     def _collect_expired(self) -> None:
