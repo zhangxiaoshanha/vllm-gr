@@ -262,9 +262,15 @@ def _profile_constraint_selection(
             shapes, backend.info.table_metadata.trie_count, compact=weight is not None
         )
         if roots_by_step:
-            count, _ = max(shapes)
-            batches = tuple(batch for rows, batch in shapes if rows == count)
-            routes[count][:1] = backend.trie_profile_routes(step, count, batches)
+            # Replace the default single-root run, keeping the mixed routes.
+            # Fewer rows can still keep more outputs live before a full chunk
+            # when the request width changes across batches.
+            routes[max(routes)].pop(0)
+            for count in dict.fromkeys(rows for rows, _ in shapes):
+                batches = tuple(batch for rows, batch in shapes if rows == count)
+                routes.setdefault(count, []).extend(
+                    backend.trie_profile_routes(step, count, batches)
+                )
         if workspace is not None:
             # Sort workspace depends on both B and W*K, not just the total rows.
             for count, _ in shapes:
