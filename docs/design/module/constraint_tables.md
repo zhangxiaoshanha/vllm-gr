@@ -232,9 +232,11 @@ history and masks while the projection and selected candidates are live.
 Startup includes the history slots of planned FULL Decode graphs before
 capture. Widths that fall back to eager execution share that history.
 It reserves the peak simultaneous source, target or same-width scratch bank
-over reachable batch, width and reorder transitions. A captured bank stays
-allocated and reduces the budget only for its exact batch, width and
-history capacity when ready. During reload, each stage and input width is
+over reachable batch, width and reorder transitions. Fixed-width Tries
+reuse the exact batch, width and history bank charged to FULL capture.
+Capture fails if that bank is unavailable. Reorder scratch, uncaptured
+shapes and dynamic SID3 fallbacks retain their own reservations. Reload
+credits only ready banks. Each stage and input width is
 paired with its own suffix allocations, including separate bank offsets.
 A resize allocates its target after selection and releases the source before
 terminal scoring. A same-width reorder keeps its scratch. Live eager suffix
@@ -242,6 +244,13 @@ buffers are credited against each requirement. The runner holds the exact
 bank and reorder scratch
 counted in that calculation through device synchronization, even if async
 output retires the batch during validation.
+
+Trie forward probes account for packed prompt uploads, reordered page
+tables and Decode positions. Reload credits only storage pinned through
+synchronization. Prefill fills the longest permitted prompts first to
+exercise per-request attention temporaries. It writes to one private KV
+layer reused across layers. Before KV initialization, Decode also uses a
+private prefix page.
 
 The runner also executes each retained eager Decode shape with its bank
 and any same-width scratch reserved. The attention and feed-forward layers

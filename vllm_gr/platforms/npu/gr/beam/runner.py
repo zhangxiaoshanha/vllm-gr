@@ -81,6 +81,10 @@ class SuffixMemoryBudget(NamedTuple):
     inputs: tuple[torch.Tensor, ...] = ()
 
     @property
+    def input_credit(self) -> int:
+        return sum(view.untyped_storage().nbytes() for view in self.inputs)
+
+    @property
     def missing_bytes(self) -> int:
         return max((p.peak for shapes in self.shapes.values() for p in shapes), default=0)
 
@@ -368,8 +372,8 @@ class AscendBeamExecution:
                 previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements
 
-    def selection_inputs(self, positions_by_batch, temperature_bytes, budget=None):
-        """Reserve packed uploads at startup and credit pinned views during reload."""
+    def _packed_sizes(self, positions_by_batch):
+        """Backing bytes for the prompt table and all Decode positions."""
         from ..options import prefill_token_budget
 
         config = self.runner.vllm_config
@@ -382,24 +386,48 @@ class AscendBeamExecution:
         block = cache.block_size if cache is not None else config.cache_config.block_size
         pages = (limit + block - 1) // block
         word = np.dtype(np.int64).itemsize
-        views = budget.inputs if budget is not None else ()
-        credit = sum(view.untyped_storage().nbytes() for view in views)
         blocks = {}
         for batch, positions in positions_by_batch.items():
             total = min(tokens, batch * limit)
             prefill = prefill_input_words(total, batch, pages) * word
-            session = _session_input_words(positions, batch) * word - temperature_bytes
-            blocks[batch] = _shortfall((prefill, session), credit)
+            session = _session_input_words(positions, batch) * word
+            blocks[batch] = prefill, session, batch * pages * np.dtype(np.int32).itemsize
         return blocks
+
+    def selection_inputs(self, positions_by_batch, temperature_bytes, budget=None):
+        """The selection probe already owns its temperature."""
+        credit = budget.input_credit if budget is not None else 0
+        return {
+            batch: _shortfall((prefill, session - temperature_bytes), credit)
+            for batch, (prefill, session, _) in self._packed_sizes(positions_by_batch).items()
+        }
+
+    def forward_inputs(self, budget):
+        """Include the widest reachable input of each stage, before live credits."""
+        positions: dict[int, int] = {}
+        for (step, batch), profiles in budget.shapes.items():
+            if step:
+                positions[batch] = positions.get(batch, 0) + batch * profiles[0].width
+        return self._packed_sizes(positions)
 
     def suffix_memory_bytes(self):
         """Budget the reachable simultaneous suffix buffers."""
         steps = self._suffix_history_steps(startup=True)
 
-        def gathered(batch, width, history):
-            return False
+        # FULL capture already charges its persistent banks. Only fixed
+        # schedules guarantee reuse. SID3 may fall back to an adjacent width.
+        graph = getattr(self.runner, "graph_manager", None)
+        constrained, _ = self._suffix_constraint()
+        fixed = (
+            constrained
+            and self.gr_config.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
+        )
+        planned = set(getattr(graph, "decode_shapes", ())) if fixed else set()
 
-        requirements = self._suffix_requirements(steps, gathered)
+        def captured(batch, width, history):
+            return (batch, width) in planned and getattr(graph, "steps", None) == history
+
+        requirements = self._suffix_requirements(steps, captured)
         return SuffixMemoryBudget(None, None, requirements, steps).missing_bytes
 
     def suffix_memory_budget(self) -> SuffixMemoryBudget:

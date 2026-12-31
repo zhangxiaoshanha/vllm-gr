@@ -827,6 +827,18 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
         graph.decode_bank = lambda batch, width, history: graph if width == 128 else None
         full.runner.graph_manager = graph
         scratch = 32 * mib * (depth - 1)
+        graph.decode_shapes = ((4, 127),)
+        assert full.suffix_memory_bytes() == 2 * scratch + offsets
+        graph.decode_shapes = ((4, 128),)
+        if depth > 3:
+            # The uncaptured batch of two still needs its own offsets.
+            assert full.suffix_memory_bytes() == scratch + 16
+        graph.decode_shapes = ((1, 128), (2, 128), (4, 128))
+        assert full.suffix_memory_bytes() == (scratch if depth > 3 else 2 * scratch + offsets)
+        graph.steps -= 1
+        assert full.suffix_memory_bytes() == 2 * scratch + offsets
+        graph.steps += 1
+        # Only a ready graph earns the same credit on reload.
         assert full.suffix_memory_budget().missing_bytes == 2 * scratch + offsets
         graph.decode = {"shape": True}
         budget = full.suffix_memory_budget()
@@ -1150,8 +1162,8 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
         graph_manager=None,
         profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
         synchronize=Mock(),
-        profile_constraint_prefill=Mock(),
-        # A Mock would retain the credited buffers in its call history.
+        # Mocks would retain the credited buffers in their call history.
+        profile_constraint_prefill=lambda backend, budget: None,
         profile_constraint_decode=lambda budget: None,
         vllm_config=SimpleNamespace(
             model_config=model,

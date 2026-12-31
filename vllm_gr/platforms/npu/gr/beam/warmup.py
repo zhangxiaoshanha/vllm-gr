@@ -91,7 +91,7 @@ def validate_constraint_activation(runner, backends) -> None:
     budget = runner.beam_execution.suffix_memory_budget()
     try:
         for backend in backends:
-            runner.profile_constraint_prefill(backend)
+            runner.profile_constraint_prefill(backend, budget)
             _profile_constraint_selection(runner, backend, include_full_head=False, budget=budget)
         # All versions share the decoder. Check its transient allocations
         # separately from head projection, sorting and suffix reorder.

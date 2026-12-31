@@ -1329,6 +1329,17 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
         miss.model_runner.graph_reserved_bytes.assert_called_once()
 
 
+def test_capture_rejects_missing_decode_output(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _multi_batch_graph_manager(graph_module)
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    manager._capture = lambda entry, metadata: setattr(entry, "graph", Mock())
+    with pytest.raises(RuntimeError, match="Missing FULL Decode bank"):
+        manager.capture_startup()
+    assert not manager.captured and not manager.decode
+
+
 def test_failed_startup_resets_complete_and_partial_graphs(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
