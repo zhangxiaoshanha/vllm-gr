@@ -7,7 +7,7 @@ regions served by the same model and tokenizer.
 
 ## Fixed-depth Tries on native Ascend
 
-Use `constraint_trie_v1` for fixed-width Eager requests with three to six
+Use `constraint_trie_v1` for Eager requests with three to six
 generated SID tokens. The checkpoint, tokenizer and catalog must agree on
 the depth. Existing three-token v1/v2 tables retain the xLLM fast path.
 A three-token model with a synthetic fourth level can exercise the execution
@@ -61,7 +61,13 @@ gr:
       tokenizer: "sha256:<tokenizer-digest>"
 ```
 
-Use one width entry per SID token in both schedules. Set `max_decode_steps`
+Use one width entry per SID token in both schedules. Three-token Tries
+support the same varying widths as three-token tables. For example, use
+`beam_width: [4, 4, 4]` and `candidate_width: [4, 2, 1]` to retain four
+beams while reducing the number of candidates per parent. At depths four
+through six, keep each schedule constant across steps.
+
+Set `max_decode_steps`
 to at least that depth. Startup and reload reject a different table depth.
 The request budget after excluding boundary tokens must equal the depth.
 

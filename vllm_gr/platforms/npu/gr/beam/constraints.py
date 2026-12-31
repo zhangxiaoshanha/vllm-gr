@@ -69,13 +69,6 @@ class ConstraintStageVocabulary(StageVocabulary):
             local[:, index] = torch.where(in_range, mapped, padding)
         return local
 
-    def global_tokens(
-        self, token_ids: torch.Tensor, valid_mask: torch.Tensor, step: int
-    ) -> torch.Tensor:
-        ids = self.stage_token_ids[step]
-        mapped = ids[token_ids.to(torch.int64).clamp(0, ids.numel() - 1)].to(torch.int32)
-        return torch.where(valid_mask, mapped, 0).contiguous()
-
 
 def _build_constraint_stage_vocab(
     table: ConstraintTable, upload: Callable[[NDArray[Any]], torch.Tensor]
@@ -227,14 +220,17 @@ def _select_trie(
         indices = indices.masked_fill(~valid, 0)
         ids = tokens.index_select(0, indices.flatten()).view_as(indices)
         if step == metadata.current_step:
+            children, legal = ids, valid
             break
         matches = valid & (ids == metadata.prefix_token_ids[:, step, None])
         live = matches.any(dim=1)
         nodes = indices.masked_fill(~matches, 0).amax(dim=1)
+        # Keep the scratch space for adjacent levels from overlapping.
+        del matches, indices, valid, ids
     # Legal children restrict Top-K, not the probability denominator.
-    values = logits.gather(1, ids.long()).masked_fill(~valid, -torch.inf)
+    values = logits.gather(1, children.long()).masked_fill(~legal, -torch.inf)
     values = values.float().masked_fill(~torch.isfinite(values), -torch.inf)
-    tokens, mask = _select_legal_columns(values, ids, valid, metadata.top_k)
+    tokens, mask = _select_legal_columns(values, children, legal, metadata.top_k)
     return _score_catalog(logits, tokens, mask, metadata.temperatures)
 
 
@@ -481,6 +477,27 @@ class AscendConstraintBackend:
             token_ids = torch.where(logits.gather(1, safe) > cutoff, upper_ids, token_ids)
         stage_ids = stage_vocab.stage_token_ids[metadata.current_step] if stage_vocab else None
         return _score_catalog(logits, token_ids, mask, metadata.temperatures, stage_ids)
+
+    def trie_profile_routes(
+        self, step: int, rows: int, batches: tuple[int, ...]
+    ) -> list[tuple[int, ...]]:
+        """Repeat every visited level's widest root at this stage's row count."""
+        roots = dict.fromkeys(self.profile_roots[: step + 1])
+        routes = [(root,) * rows for root in roots]
+        if len(self._trie_levels) > 1 and rows > self._chunk and rows % self._chunk:
+            # Minimize the tail after the last full chunk so that as many
+            # earlier outputs as possible stay live. Never split a request.
+            boundaries = (
+                start
+                for batch in batches
+                for start in range(0, rows - self._chunk + 1, rows // batch)
+            )
+            split = min(boundaries, key=lambda start: (rows - start) % self._chunk)
+            if split:
+                for root in roots:
+                    other = int(root == 0)
+                    routes.append((other,) * split + (root,) * (rows - split))
+        return routes
 
     def _select_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]

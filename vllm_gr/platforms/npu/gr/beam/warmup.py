@@ -253,9 +253,9 @@ def _profile_constraint_selection(
             shapes, backend.info.table_metadata.trie_count, compact=weight is not None
         )
         if roots_by_step:
-            # Run the widest root for this level at the largest admitted batch.
-            count = max(routes)
-            routes[count][0] = (roots_by_step[step],) * count
+            count, _ = max(shapes)
+            batches = tuple(batch for rows, batch in shapes if rows == count)
+            routes[count][:1] = backend.trie_profile_routes(step, count, batches)
         if workspace is not None:
             # Sort workspace depends on both B and W*K, not just the total rows.
             for count, _ in shapes:

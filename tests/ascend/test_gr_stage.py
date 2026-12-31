@@ -685,11 +685,15 @@ def test_trie_native_eager_dispatch(
         from vllm_gr.platforms.npu.gr.beam.constraints import AscendConstraintBackend
 
         select = AscendConstraintBackend.select_for_rows
-        probed = []
+        probed: list[AscendConstraintBackend] = []
 
         def fail_at_capacity(candidate: Any, logits: torch.Tensor, meta: Any, roots: Any) -> Any:
             result = select(candidate, logits, meta, roots)
-            if meta.current_step == depth - 1 and logits.shape[0] == 8:
+            if (
+                meta.current_step == fail_step
+                and logits.shape[0] == 8
+                and (fail_root is None or roots == (fail_root,) * 8)
+            ):
                 assert runner.constraint_backend.current is active
                 probed.append(candidate)
                 raise RuntimeError("injected profile failure")
@@ -697,10 +701,24 @@ def test_trie_native_eager_dispatch(
 
         with monkeypatch.context() as patch:
             patch.setattr(AscendConstraintBackend, "select_for_rows", fail_at_capacity)
-            for version, catalogs in (
-                ("same-degrees", larger),
-                ("wider", wider),
-                ("narrower", narrower),
+            # Root 0 is widest only at Prefill. Decode still traverses its first
+            # level at eight rows, even though root 1 has more children at step 1.
+            wide_prefix = [
+                [(a,) + (1,) * (depth - 1) for a in range(16)],
+                [(1, b) + (1,) * (depth - 2) for b in range(2)],
+            ]
+            # At step 2, neither the first nor the current widest root
+            # covers the intermediate level on root 1.
+            wide_middle = [
+                [(a, 1, c) + (1,) * (depth - 3) for a in range(4) for c in range(2)],
+                [(1, b) + (1,) * (depth - 2) for b in range(16)],
+            ]
+            for version, catalogs, fail_step, fail_root in (
+                ("same-degrees", larger, depth - 1, None),
+                ("wider", wider, depth - 1, None),
+                ("narrower", narrower, depth - 1, None),
+                ("wide-prefix", wide_prefix, 1, 0),
+                ("wide-middle", wide_middle, 2, 1),
             ):
                 path.write_bytes(
                     build_trie_artifact(catalogs, vocab_size=16, tokenizer_digest=digest)

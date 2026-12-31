@@ -48,8 +48,10 @@ in the level is its child's row index at the next level. This avoids packing
 the entire prefix and root into one integer. The Ascend backend rebases the
 levels per root and reuses host routing, startup probes and version leases.
 For the Trie path the loader releases the host layout after upload and before
-the readiness probe. Full-batch profiling uses a root with the largest
-branching factor at each step. The activation check runs for every new
+the readiness probe. Each Decode step walks the prefix again with one row
+per input beam. At that step's largest admitted row count, profiling covers
+the widest root of every level visited so far, including the first level.
+The activation check runs for every new
 version, including replacements with unchanged maximum degrees. The new
 table can be larger even if its widest row has not changed. If the check
 fails, the published version remains active.

@@ -35,6 +35,16 @@ _CATALOGS = [
 
 
 def _catalogs(depth: int) -> list[list[tuple[int, ...]]]:
+    if depth == 3:
+        return [
+            [
+                (a, (a + b) % 8, (root * 4 + b + c) % 16)
+                for a in range(4)
+                for b in range(4)
+                for c in range(4)
+            ]
+            for root in range(2)
+        ]
     # A shared penultimate token must not erase the earlier branch.
     return [
         [(*p, *([3] * (depth - 5)), p[3]) if depth > 4 else p for p in row] for row in _CATALOGS
@@ -177,6 +187,22 @@ def test_trie_profile_covers_widest_root_at_each_step(
     )
     _profile_constraint_selection(runner, backend)
     assert {(4, 3), (16, 4), (16, 5), (16, 7)} <= set(shapes)
+    # Three requests with four input beams each. The first request's
+    # results can still be live when a full eight-row chunk runs last.
+    monkeypatch.setattr(backend, "_chunk", 8)
+    early, current = int(reverse), int(not reverse)
+    routes = backend.trie_profile_routes(2, 12, (3,))
+    assert len(routes) == len(set(routes)) == 4
+    assert (current,) * 4 + (early,) * 8 in routes
+    assert (early,) * 4 + (current,) * 8 in routes
+    assert len(backend.trie_profile_routes(2, 16, (4,))) == 2
+    # Same total rows, but only B=3 permits a split at row four.
+    assert (early,) * 4 + (current,) * 8 in backend.trie_profile_routes(2, 12, (3, 4))
+    # Each request spans more than one chunk. Splitting after the first
+    # request leaves 24 rows (three full chunks), not a final short chunk.
+    assert (early,) * 12 + (current,) * 24 in backend.trie_profile_routes(2, 36, (3,))
+    monkeypatch.setattr(backend, "_chunk", 3)
+    assert (early,) * 4 + (current,) * 12 in backend.trie_profile_routes(2, 16, (4,))
     backend.close()
 
 
@@ -308,13 +334,24 @@ def test_trie_legal_negative_infinity_is_not_padding(
         pytest.param("npu:0", marks=[pytest.mark.l2, pytest.mark.npu_test]),
     ],
 )
-@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
-def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, depth: int) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("widths", "candidates"),
+    [
+        pytest.param((2, 4, 2), (2, 4, 2), id="3-vary-beams"),
+        pytest.param((4, 4, 4), (4, 2, 1), id="3-vary-candidates"),
+        *(pytest.param((4,) * d, (4,) * d, id=str(d)) for d in (4, 5, 6)),
+    ],
+)
+def test_trie_candidates_and_survivors(
+    tmp_path: Path, batch: int, target: str, widths: tuple[int, ...], candidates: tuple[int, ...]
+) -> None:
     if target != "cpu":
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("No usable Ascend NPU")
     device = torch.device(target)
+    depth = len(widths)
+    DeploymentOptions(beam_width=widths, candidate_width=candidates)
     table = load_trie_artifact(_spec(tmp_path, depth), 16)
     backend = AscendConstraintBackend(
         table, device=device, dtype=torch.float16, max_rows=batch * 4, max_top_k=4
@@ -328,8 +365,8 @@ def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, 
     state: BeamState | None = None
     oracle: BeamState | None = None
     generator = torch.Generator().manual_seed(619)
-    for step in range(depth):
-        width = 1 if step == 0 else 4
+    for step, k in enumerate(candidates):
+        width = 1 if step == 0 else widths[step - 1]
         rows = batch * width
         roots = tuple(b % 2 for b in range(batch) for _ in range(width))
         prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=device)
@@ -337,14 +374,14 @@ def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, 
             prefixes[:, :step].copy_(state.sequences.reshape(rows, step))
         logits = torch.randn((rows, 16), generator=generator).half()
         temps = torch.tensor([0.0, 0.5, 1.0, 2.0] * rows)[:rows]
-        meta = ConstraintMetadata(prefixes, temps.to(device), step, 4)
+        meta = ConstraintMetadata(prefixes, temps.to(device), step, k)
         actual = backend.select_for_rows(logits.to(device), meta, roots)
         host_prefixes: list[tuple[int, ...]] = (
             [()] * rows
             if oracle is None
             else [tuple(row) for row in oracle.sequences.reshape(rows, step).tolist()]
         )
-        expected = reference.select(logits, temps, roots, host_prefixes, 4)
+        expected = reference.select(logits, temps, roots, host_prefixes, k)
         torch.testing.assert_close(actual.valid_mask.cpu(), expected.valid_mask)
         torch.testing.assert_close(actual.token_ids.cpu(), expected.token_ids)
         torch.testing.assert_close(
@@ -359,7 +396,7 @@ def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, 
             actual.logprobs,
             actual.valid_mask,
             batch_size=batch,
-            output_width=4,
+            output_width=widths[step],
             workspace=workspace,
         )
         oracle, expected_parents = advance_beams(
@@ -368,7 +405,7 @@ def test_trie_candidates_and_survivors(tmp_path: Path, batch: int, target: str, 
             expected.logprobs,
             expected.valid_mask,
             batch_size=batch,
-            output_width=4,
+            output_width=widths[step],
         )
         torch.testing.assert_close(parents.cpu(), expected_parents)
         torch.testing.assert_close(state.sequences.cpu(), oracle.sequences)

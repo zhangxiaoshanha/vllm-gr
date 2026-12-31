@@ -256,7 +256,8 @@ the model's KV reorder capacity.
 CUDA has no corresponding six-step limit. The v1 and v2 constraint tables
 require exactly three effective steps. Native Ascend Eager also supports
 [fixed-depth Tries](constraint_tables.md#fixed-depth-tries-on-native-ascend)
-with three to six levels and fixed widths. Ascend SID-stage vocabulary execution
+with three to six levels. Widths can vary across steps only at depth three.
+Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
 for related features.
 
