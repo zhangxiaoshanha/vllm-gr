@@ -721,7 +721,7 @@ def test_trie_native_eager_dispatch(
     budget = runner.beam_execution.suffix_memory_budget()
     assert budget.history == depth - 1
     assert {stage for stage, _ in budget.shapes} == set(range(depth))
-    runner.profile_constraint_prefill = lambda backend: None
+    runner.profile_constraint_prefill = lambda backend, budget: None
     runner.profile_constraint_decode = lambda budget: None
     runner.profile_full_logits = lambda rows: torch.zeros(rows, 16)
 
@@ -1444,9 +1444,58 @@ def test_trie_reload_uses_admitted_batches(
         assert warm == [(1, (128,) * depth, (128,) * depth)]
         runner._profile_tokens.assert_called_once_with(128 - depth, batch=1, logits_projection=None)
 
+    # Exercise the full startup path before the KV cache is bound. The largest
+    # legal Decode forward can be wider than the longest legal Prefill.
+    from vllm.config import CompilationMode
+
+    cfg = SimpleNamespace(
+        scheduler_config=scheduler,
+        cache_config=SimpleNamespace(block_size=128),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        model_config=SimpleNamespace(
+            max_model_len=128,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=128),
+        ),
+    )
+    cold = native.AscendModelRunner(cfg, torch.device("cpu"))
+    cold.beam_execution = native.AscendBeamExecution(cold, gr, {}, backend)
+    cold.constraint_backend = backend
+    cold.get_kv_cache_layer_configs = lambda: {"layer": None}
+    cold._mask = lambda: None
+    cold._forward = Mock()
+    cold.synchronize = Mock()
+    cold.profile_run()
+    prefill, *decode = cold._forward.call_args_list
+    total, batch = (384, 4) if depth == 3 else (128 - depth, 1)
+    assert len(prefill.args[0]) == total and len(prefill.args[2]) == batch
+    assert max(len(call.args[0]) for call in decode) == (384 if depth == 3 else 128)
+    assert all(isinstance(call.args[3], native.BeamDecodeMetadata) for call in decode)
+    assert all(call.args[3].profile_kv is not None for call in [prefill, *decode])
+    assert cold.kv_cache is None
     scheduler.max_num_scheduled_tokens = 4
     scheduler.max_num_batched_tokens = 512
     assert beam_capacity(gr, scheduler) == (4, 512)
+    cfg.model_config.max_model_len = depth + 1024
+    cfg.model_config.dtype = torch.bfloat16
+    scheduler.max_num_scheduled_tokens = 512
+    cold._forward.reset_mock()
+    cold.profile_run()
+    meta = cold._forward.call_args_list[0].args[3]
+    assert tuple(meta.seq_lens) == (509, 1, 1, 1)
+    assert meta.profile_kv.shape[1] == 7
+    assert meta.slot_mapping[-3:].tolist() == [512, 640, 768]
+
+    scheduler.max_num_scheduled_tokens = 4
+    cfg.model_config.max_model_len = depth + 1
+    cold._forward.reset_mock()
+    _prepare_cpu_runner(cold)
+    live = cast(Any, cold.kv_cache).caches["layer"]
+    cold.profile_constraint_prefill(backend, cold.beam_execution.suffix_memory_budget())
+    _, _, indices, meta = cold._forward.call_args.args
+    assert indices == (3, 2, 1, 0)
+    assert meta.profile_kv.data_ptr() != live.data_ptr()
+    assert meta.slot_mapping.tolist() == [0, 128, 256, 384]
 
 
 def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNamespace) -> None:

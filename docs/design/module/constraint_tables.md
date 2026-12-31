@@ -239,6 +239,13 @@ bank and reorder scratch
 counted in that calculation through device synchronization, even if async
 output retires the batch during validation.
 
+Trie forward probes account for packed prompt uploads, reordered page
+tables and Decode positions. Reload credits only storage pinned through
+synchronization. Prefill fills the longest permitted prompts first to
+exercise per-request attention temporaries. It writes to one private KV
+layer reused across layers. Before KV initialization, Decode also uses a
+private prefix page.
+
 The runner also executes each retained eager Decode shape with its bank
 and any same-width scratch reserved. The attention and feed-forward layers
 run before the head, so the two peaks are checked separately. Decode reads
