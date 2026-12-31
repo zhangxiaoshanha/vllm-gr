@@ -1005,6 +1005,21 @@ def test_trie_graph_shapes_use_catalog_depth(graph_module: Any, depth: int, tmp_
             "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
         },
     )
+    # At B=4 only the narrower three-step schedule can fit 12 Decode rows.
+    limited = _multi_batch_graph_manager(
+        graph_module,
+        max_context=8,
+        max_rows=12,
+        prefill=True,
+        beam_batch_sizes=[1, 4],
+        prefill_token_buckets=[12],
+        npu_bsnd_capture_specs="12,4",
+        **settings,
+    )
+    assert limited.batch_sizes == ((1, 4) if depth == 3 else (1,))
+    assert limited.bsnd_specs == (((12, 4),) if depth == 3 else ())
+    assert limited.decode_shapes == (((4, 2), (1, 4), (1, 2)) if depth == 3 else ((1, 4),))
+
     # With 384 cached tokens, reserve exactly D more positions for generation.
     query = 512 - 384 - depth
     manager = _multi_batch_graph_manager(

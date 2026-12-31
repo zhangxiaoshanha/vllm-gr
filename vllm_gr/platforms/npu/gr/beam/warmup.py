@@ -10,12 +10,8 @@ import torch
 from vllm_ascend_native.beam.state import BeamState, advance_beams
 from vllm_ascend_native.ops.xllm.beam import select_xllm_beams, supports_xllm_beam
 from vllm_gr.config import resolve_candidate_width
-from vllm_gr.config.beam_widths import (
-    SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS,
-    request_width_schedules,
-    stage_candidate_width,
-)
-from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
+from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS, runtime_constraint_table
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms.npu.gr.options import (
@@ -23,7 +19,6 @@ from vllm_gr.platforms.npu.gr.options import (
     candidate_capacity,
     use_xllm_decision,
 )
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 
@@ -31,17 +26,17 @@ from .candidates import select_sid_stage_candidates, select_unconstrained_candid
 def _warmup_shapes(gr, scheduler, workspace):
     deployment = gr.deployment
     budget = scheduler.max_num_batched_tokens
+    max_batch, _ = beam_capacity(gr, scheduler)
     batches = tuple(
-        b
-        for b in deployment.beam_batch_sizes
-        if b <= min(workspace.max_batch_size, beam_execution_batch_limit(scheduler), budget)
+        b for b in deployment.beam_batch_sizes if b <= min(workspace.max_batch_size, max_batch)
     )
     if not batches:
         return
     schedules = set()
     widths = deployment.beam_width
     dynamic, per_parent = request_width_schedules(widths, deployment.candidate_width)
-    steps = gr.beam_max_decode_steps
+    table = runtime_constraint_table(gr)
+    steps = gr.constraint_depth if table is not None and table.enabled else gr.beam_max_decode_steps
     if widths is None:
         width = min(gr.beam_max_width, resolve_candidate_width(gr))
         widths = candidates = (width,) * steps
@@ -110,9 +105,6 @@ def _stage_shapes(gr, scheduler, backend, step, k):
     """Return the largest reachable (input rows, batch) for each admitted batch."""
     max_batch, capacity = beam_capacity(gr, scheduler)
     budget = min(capacity, backend.info.max_rows)
-    if gr.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS:
-        # An oversized batch cannot enter a fixed-width Decode at a smaller W.
-        max_batch = min(max_batch, budget // gr.beam_max_width)
     # A projection consumes the preceding winners, never this stage's outputs.
     # Start with one Prefill row per request and allow each step to grow by K.
     return [
@@ -124,8 +116,6 @@ def _stage_shapes(gr, scheduler, backend, step, k):
 
 def _stage_profiles(shapes, budget, step):
     """Keep each projection paired with the storage reachable at that width."""
-    if not shapes:
-        return {}
     if budget is None:
         return {((), ()): shapes}
     profiles: dict[tuple[tuple[int, ...], tuple[int, ...]], list[tuple[int, int]]] = {}
@@ -277,6 +267,17 @@ def _profile_constraint_selection(
                 if count not in routes:
                     routes[count] = [(0,) * count]
         for rows, groups in routes.items():
+            inputs = ()
+            if roots_by_step and budget is not None:
+                inputs = max(
+                    (
+                        budget.selection_inputs(runner, b, temperatures.nbytes)
+                        for count, b in shapes
+                        if count == rows
+                    ),
+                    key=sum,
+                )
+            packed = reserve(inputs)
             reservation = reserve(selection)
             prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
             metadata = ConstraintMetadata(prefixes, temperatures, step, k)
@@ -315,7 +316,7 @@ def _profile_constraint_selection(
                             min(scheduler.max_num_batched_tokens, backend.info.max_rows) // batch,
                         )
                         _profile_reorder_indices(runner.device, batch, rows // batch, width)
-            del selected, logits, metadata, prefixes, reservation
+            del selected, logits, metadata, prefixes, reservation, packed
 
     def profile(step, weight=None):
         shapes = _stage_shapes(gr, scheduler, backend, step, k)

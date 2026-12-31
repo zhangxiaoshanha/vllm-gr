@@ -33,14 +33,19 @@ def padded_tnd_lengths(query_starts, seq_lens, bucket):
     return q_ends, kv_lens
 
 
-def parse_bsnd_specs(raw, buckets):
+def parse_bsnd_specs(raw, buckets, *, batches=None):
     specs = set()
     for item in raw.split(";"):
         if not item.strip():
             continue
         total, batch = map(int, item.split(","))
-        if total not in buckets or batch not in (1, 2, 4) or total % batch:
+        if batch not in (1, 2, 4) or total <= 0 or total % batch:
             raise ValueError("BSND requires configured T divisible by B in (1, 2, 4)")
+        # A filtered batch may refer to a bucket clipped by the smaller capacity.
+        if batches is not None and batch not in batches:
+            continue
+        if total not in buckets:
+            raise ValueError("BSND requires a configured token bucket")
         specs.add((total, batch))
     return tuple(sorted(specs))
 

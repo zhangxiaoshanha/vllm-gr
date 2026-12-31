@@ -19,6 +19,7 @@ from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
 from .input_batch import (
     HostVector,
     RequestState,
+    prefill_input_words,
     prepare_input_batch,
 )
 
@@ -490,7 +491,7 @@ class AscendModelRunner:
         # Token IDs, positions and last-token indices are int64. Store the
         # int32 slots and zero-padded page table in the remaining whole words.
         split = 2 * n + rows
-        host = np.zeros(split + (n + rows * cols + 1) // 2, dtype=np.int64)
+        host = np.zeros(prefill_input_words(n, rows, cols), dtype=np.int64)
         host[:n] = batch.token_ids
         host[n : 2 * n] = batch.positions
         host[2 * n : split] = logits_indices

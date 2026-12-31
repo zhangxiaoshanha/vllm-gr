@@ -834,7 +834,7 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
         assert widths == ([128, 127] if depth == 3 else [128])
         if depth > 3:
             assert budget.missing_bytes == scratch
-            from vllm_gr.platforms.npu.gr.beam.warmup import _stage_profiles, _stage_shapes
+            from vllm_gr.platforms.npu.gr.beam.warmup import _stage_shapes
 
             scheduler = full.runner.vllm_config.scheduler_config
             scheduler.max_num_batched_tokens = 511
@@ -844,9 +844,8 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
             assert (511 // 4 * 4, 4) not in shapes
             assert (256, 2) in shapes
             scheduler.max_num_batched_tokens = 127
-            shapes = _stage_shapes(full.gr_config, scheduler, backend, 1, 128)
-            assert not shapes
-            assert not _stage_profiles(shapes, None, 1)
+            with pytest.raises(ValueError, match="max_num_batched_tokens=127"):
+                _stage_shapes(full.gr_config, scheduler, backend, 1, 128)
 
 
 @pytest.mark.l1  # type: ignore[misc]

@@ -114,8 +114,10 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             bsnd_buckets = tnd_buckets | legacy_buckets
             self.bsnd_specs = tuple(
                 (tokens, batch)
-                for tokens, batch in parse_bsnd_specs(settings.bsnd_specs, bsnd_buckets)
-                if batch in self.batch_sizes and tokens // batch <= self.max_kvlen
+                for tokens, batch in parse_bsnd_specs(
+                    settings.bsnd_specs, bsnd_buckets, batches=self.batch_sizes
+                )
+                if tokens // batch <= self.max_kvlen
             )
         else:
             self.buckets = ()

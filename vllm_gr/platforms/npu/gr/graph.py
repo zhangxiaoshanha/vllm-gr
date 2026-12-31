@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from vllm_ascend_native.graph.manager import AscendGraphManager, GraphSettings
+from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
 from vllm_gr.config.models import (
     TRIE_TABLE_FORMAT,
     parse_cached_prefill_spec,
@@ -28,12 +29,15 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         if table is not None and table.format == TRIE_TABLE_FORMAT
         else gr.beam_max_decode_steps
     )
+    widths = gr.beam_graph_widths or ()
+    if gr.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS:
+        widths = ()  # The manager always includes the fixed deployment width.
     settings = GraphSettings(
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
         batch_sizes=deployment.beam_batch_sizes,
         prefill_kv_bound=deployment.prefill_kv_bound,
         steps=max(0, depth - 1),
-        widths=gr.beam_graph_widths or (),
+        widths=widths,
         decode_graphs=gr.beam_graph_active,
         width=gr.beam_max_width,
         batch=gr.beam_graph_batch_size,
