@@ -124,6 +124,8 @@ def _stage_shapes(gr, scheduler, backend, step, k):
 
 def _stage_profiles(shapes, budget, step):
     """Keep each projection paired with the storage reachable at that width."""
+    if not shapes:
+        return {}
     if budget is None:
         return {((), ()): shapes}
     profiles: dict[tuple[tuple[int, ...], tuple[int, ...]], list[tuple[int, int]]] = {}
