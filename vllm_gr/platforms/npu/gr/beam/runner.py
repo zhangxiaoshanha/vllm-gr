@@ -23,6 +23,7 @@ from vllm_ascend_native.worker.async_output import (
     AscendAsyncBeamOutput,
     BeamOutputHandler,
 )
+from vllm_ascend_native.worker.input_batch import prefill_input_words
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.constraints.backend import HostRoots, SelectionRequest, result_from_output
 from vllm_gr.platforms.npu.gr.options import (
@@ -64,6 +65,11 @@ class _SuffixProfile(NamedTuple):
 _SuffixShapes = tuple[_SuffixProfile, ...]
 
 
+def _session_input_words(positions: int, batch: int) -> int:
+    """Int64 Decode positions and a word-aligned float32 temperature and int32 lengths."""
+    return positions + (1 + batch + 1) // 2
+
+
 class SuffixMemoryBudget(NamedTuple):
     """Keep the exact allocations credited against a reload's suffix requirement."""
 
@@ -71,6 +77,26 @@ class SuffixMemoryBudget(NamedTuple):
     scratch: torch.Tensor | None
     shapes: dict[tuple[int, int], _SuffixShapes]
     history: int
+    inputs: tuple[torch.Tensor, ...] = ()
+
+    def selection_inputs(self, runner, batch: int, temperature_bytes: int) -> tuple[int, ...]:
+        """Reserve the two packed uploads retained by the prompt table and temperature."""
+        from ..options import prefill_token_budget
+
+        depth = runner.beam_execution.gr_config.constraint_depth
+        limit = runner.model_config.max_model_len - depth
+        total = min(prefill_token_budget(runner.vllm_config.scheduler_config), batch * limit)
+        if total < batch:
+            return ()
+        # Padding follows the longest prompt, including any cached prefix.
+        block = runner.kv_cache.block_size
+        pages = (limit + block - 1) // block
+        positions = sum(self.stage_shapes(i, batch)[0].width * batch for i in range(1, depth))
+        word = np.dtype(np.int64).itemsize
+        prefill = prefill_input_words(total, batch, pages) * word
+        session = _session_input_words(positions, batch) * word - temperature_bytes
+        credit = sum(view.untyped_storage().nbytes() for view in self.inputs)
+        return _shortfall((prefill, session), credit)
 
     @property
     def missing_bytes(self) -> int:
@@ -84,6 +110,16 @@ class SuffixMemoryBudget(NamedTuple):
         return max((p.peak for p in self.stage_shapes(step, batch)), default=0)
 
 
+def _shortfall(blocks: tuple[int, ...], credit: int) -> tuple[int, ...]:
+    # Keep separate allocations for allocator rounding.
+    missing = []
+    for size in blocks:
+        if size > credit:
+            missing.append(size - credit)
+        credit = max(0, credit - size)
+    return tuple(missing)
+
+
 def _suffix_shapes(
     required: list[tuple[int, ...]],
     live: int,
@@ -92,21 +128,11 @@ def _suffix_shapes(
 ) -> _SuffixShapes:
     """Keep narrower projections only when a phase needs more suffix storage."""
 
-    def shortfall(blocks: tuple[int, ...]) -> tuple[int, ...]:
-        # Separate blocks keep allocator rounding for KV, offsets and scratch.
-        credit = live
-        missing = []
-        for size in blocks:
-            if size > credit:
-                missing.append(size - credit)
-            credit = max(0, credit - size)
-        return tuple(missing)
-
     profiles = []
     selection_peak = resize_peak = eager_peak = -1
     for width in range(len(required) - 1, 0, -1):
-        selection = shortfall(required[width])
-        target = shortfall(resize[width]) if resize else ()
+        selection = _shortfall(required[width], live)
+        target = _shortfall(resize[width], live) if resize else ()
         before, after = sum(selection), sum(target)
         # A captured width cannot cover an eager forward. Even if live
         # buffers cover both reservations, retain the eager fallback.
@@ -385,7 +411,9 @@ class AscendBeamExecution:
 
         history = self._suffix_history_steps()
         requirements = self._suffix_requirements(history, captured, live)
-        return SuffixMemoryBudget(bank, scratch, requirements, history)
+        # Pin both backing stores through synchronization even if the session retires.
+        inputs = tuple(t for t in (self._decode_block_table, self._temperatures) if t is not None)
+        return SuffixMemoryBudget(bank, scratch, requirements, history, inputs)
 
     def execute(self, frame):
         if self._failed:
@@ -462,8 +490,7 @@ class AscendBeamExecution:
 
         # One upload: int64 positions, then a float32 temperature and int32 lengths.
         # Round the tail up to a whole int64 and leave any padding zeroed.
-        tail_words = (1 + batch + 1) // 2
-        host = np.zeros(num_positions + tail_words, dtype=np.int64)
+        host = np.zeros(_session_input_words(num_positions, batch), dtype=np.int64)
         tail = host[num_positions:].view(np.int32)
         tail.view(np.float32)[0] = params.temperature
         prefix_lens = tail[1 : 1 + batch]

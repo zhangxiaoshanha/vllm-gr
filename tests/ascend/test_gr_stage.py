@@ -128,6 +128,67 @@ def test_session_inputs_share_one_buffer(
         assert tensor.untyped_storage().data_ptr() == temperature.untyped_storage().data_ptr()
 
 
+@pytest.mark.parametrize("length", [7, 129])  # type: ignore[misc]
+def test_reload_credits_packed_session_inputs(native: SimpleNamespace, length: int) -> None:
+    import weakref
+
+    from vllm_gr.config import GRConfig
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=length + 3,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=128),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=512),
+    )
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    _prepare_cpu_runner(runner)
+    execution = runner.beam_execution = native.AscendBeamExecution(
+        runner, GRConfig(beam_max_width=4), {}
+    )
+    idle = execution.suffix_memory_budget()
+    params = SimpleNamespace(max_tokens=3, beam_width=4, dynamic_beam_widths=None, temperature=1.0)
+    execution._prepare_session_inputs(
+        SimpleNamespace(beam_params=params),
+        SimpleNamespace(num_prompt_tokens_by_request=(length,) * 2),
+    )
+    ids = execution.request_ids = ("a", "b")
+    pages = tuple(range((length + runner.kv_cache.block_size - 1) // runner.kv_cache.block_size))
+    batch = SimpleNamespace(
+        req_ids=ids,
+        token_ids=[1] * (2 * length),
+        positions=list(range(length)) * 2,
+        slot_mapping=list(range(2 * length)),
+        block_tables=(pages, pages),
+    )
+    table = runner._upload_batch(batch, (length - 1, 2 * length - 1))[-1]
+    temp = execution._temperatures
+    packed = table.untyped_storage().nbytes()
+    assert idle.selection_inputs(runner, 2, temp.nbytes) == (
+        packed,
+        temp.untyped_storage().nbytes() - temp.nbytes,
+    )
+    execution._prepare_prefix_table(ids, batch.block_tables, table)
+    retained = execution.suffix_memory_budget()
+    assert not retained.selection_inputs(runner, 2, temp.nbytes)
+
+    # Reordering and refreshing both detach the page table from the packed upload.
+    execution._prepare_prefix_table(ids[::-1], batch.block_tables, table)
+    missing = packed - table.nbytes - temp.nbytes
+    assert sum(execution.suffix_memory_budget().selection_inputs(runner, 2, temp.nbytes)) == missing
+    execution._prepare_prefix_table(ids, batch.block_tables, table)
+    execution._refresh_prompt_table(((9,) * len(pages), pages))
+    assert sum(execution.suffix_memory_budget().selection_inputs(runner, 2, temp.nbytes)) == missing
+
+    refs = weakref.ref(table), weakref.ref(temp)
+    del table, temp
+    execution._release_after_fence()
+    assert all(ref() is not None for ref in refs)
+    del retained
+    assert all(ref() is None for ref in refs)
+
+
 def test_native_gr_worker_platform_uses_upstream_attention_seam(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

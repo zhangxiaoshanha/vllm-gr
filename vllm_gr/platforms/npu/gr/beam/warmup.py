@@ -267,6 +267,17 @@ def _profile_constraint_selection(
                 if count not in routes:
                     routes[count] = [(0,) * count]
         for rows, groups in routes.items():
+            inputs = ()
+            if roots_by_step and budget is not None:
+                inputs = max(
+                    (
+                        budget.selection_inputs(runner, b, temperatures.nbytes)
+                        for count, b in shapes
+                        if count == rows
+                    ),
+                    key=sum,
+                )
+            packed = reserve(inputs)
             reservation = reserve(selection)
             prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
             metadata = ConstraintMetadata(prefixes, temperatures, step, k)
@@ -305,7 +316,7 @@ def _profile_constraint_selection(
                             min(scheduler.max_num_batched_tokens, backend.info.max_rows) // batch,
                         )
                         _profile_reorder_indices(runner.device, batch, rows // batch, width)
-            del selected, logits, metadata, prefixes, reservation
+            del selected, logits, metadata, prefixes, reservation, packed
 
     def profile(step, weight=None):
         shapes = _stage_shapes(gr, scheduler, backend, step, k)
